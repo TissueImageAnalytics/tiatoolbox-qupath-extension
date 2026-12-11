@@ -94,7 +94,7 @@ public final class TrainingCommand implements Runnable {
         var venv = RuntimePaths.venvDir();
         var candidates = new ArrayList<Path>();
         candidates.add(venv.resolve("Lib/site-packages"));
-        candidates.add(venv.resolve("lib/python3.11/site-packages"));
+        candidates.add(venv.resolve("lib/python3.12/site-packages"));
         var lib = venv.resolve("lib");
         if (Files.isDirectory(lib)) {
             try (var entries = Files.list(lib)) {
