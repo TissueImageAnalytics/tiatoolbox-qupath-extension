@@ -12,4 +12,10 @@ public interface ProgressListener {
 
     /** Periodic heartbeat with elapsed seconds since {@code .run()} started. */
     void onHeartbeat(int elapsedSeconds);
+
+    /** Called once after sampling. Non-interactive scripts continue automatically. */
+    default boolean confirmTraining(String previewJson) { return true; }
+
+    /** A stop request can arrive while this job is waiting to use the sidecar. */
+    default boolean isCancelled() { return false; }
 }

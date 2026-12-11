@@ -1,31 +1,41 @@
 # tiatoolbox-qupath-extension
 
-A QuPath extension that runs [TIAToolbox](https://github.com/tissueimageanalytics/tiatoolbox)
-inference engines from inside QuPath. Inference is performed by tiatoolbox's
-Python engines. The extension provides the QuPath-side GUI and scripting API,
-manages a Python sidecar process, and imports the resulting annotations into
-the open image.
+Train [TIAToolbox](https://github.com/TissueImageAnalytics/tiatoolbox) models
+from QuPath project annotations and run trained or pretrained models on whole
+slides. The extension manages one Python environment for both workflows and
+imports predictions into QuPath.
+
+Extension v0.7.0 uses [TIAToolbox 2.2.1](https://pypi.org/project/tiatoolbox/2.2.1/).
+To use it from source, [build and install the JAR](#developers-local-build),
+restart QuPath, then follow [Python setup](#python-setup).
 
 ## Requirements
 
 - QuPath 0.7.0 or compatible.
+- The managed runtime targets Windows and Linux on x86-64, and macOS 13+
+  on Apple Silicon. Training uses CUDA when available or CPU, including on
+  Macs. TIAToolbox 2.2.1 training requires operations unsupported by MPS.
 - JDK 21+ — only required to **build** the extension. End users do not need
   a JDK installed, QuPath ships its own JRE.
 
 ## Installation
 
-### Recommended (via the QuPath extension catalog)
+### Published versions via the QuPath extension catalog
 
- From inside QuPath:
-
-1. **Extensions → Manage extension catalogs**.
-2. **Add a catalog**, paste the URL of the TIA catalog:
+1. Open **Extensions → Manage extensions → Manage extension catalogs**.
+2. Paste the TIA catalog URL and click **Add**.
    ```
    https://github.com/TissueImageAnalytics/qupath-catalog
    ```
-3. Find **TIAToolbox extension** in the catalog list and click **Install**.
+3. In **Manage extensions**, select **TIAToolbox QuPath extension** under the TIA
+   catalog. Choose a listed version and click **Install**. For a catalog-managed
+   upgrade, use the settings button next to the extension and click **Update**.
+4. Restart QuPath.
 
 Then set up the Python runtime (see [Python setup](#python-setup) below).
+
+The previous extension and its JAR remain available on the
+[v0.6.0 release page](https://github.com/TissueImageAnalytics/tiatoolbox-qupath-extension/releases/tag/v0.6.0).
 
 ### Python setup
 
@@ -34,34 +44,223 @@ and press **Install**.
 
 The wizard sets up an isolated Python environment under your QuPath user
 directory (`<QuPath user dir>/tiatoolbox-runtime/`) using
-[uv](https://github.com/astral-sh/uv). It installs Python, TIAToolbox, and
-the small `qupath-tiatoolbox` sidecar package.
+[uv](https://github.com/astral-sh/uv). It installs Python 3.12, the bundled
+`qupath-tiatoolbox` sidecar and TIAToolbox 2.2.1 from PyPI. On first install,
+uv builds TIAToolbox from its source archive and caches the result. Without a
+Rust compiler, TIAToolbox uses NumPy for contrast enhancement. Training and
+inference can still use the GPU through PyTorch.
 
-If setup is interrupted, or if you need to refresh the environment after an
-extension update, open the same dialog and click **Re-install**.
+To upgrade from the GitHub tag, PR #1178 or an older runtime, install the
+updated extension JAR and restart QuPath. Open **Install Python runtime…**,
+leave the local clone or Git URL option unchecked under **Advanced**, then click
+**Re-install**. The installer updates the managed environment in place and
+checks that training and inference both load.
 
 ## Usage
 
-### GUI
+### Train a model
+
+1. Save classified area annotations on at least two local images in a QuPath
+   project. Use files with pixel size information readable by TIAToolbox.
+   A calibration set only in QuPath is unavailable when Python reopens a slide.
+2. Open **Extensions → TIAToolbox → Train model…**. Choose **Patch classification**
+   for a single label per patch, or **Semantic segmentation** for a pixel mask.
+3. Select the classes and architecture. Set the resolution in microns per pixel,
+   patch size and training stride. Stride follows patch size until edited.
+   A smaller stride samples overlapping patches. Review the class IDs, sampling
+   and validation settings below. Use a different run name for each experiment.
+4. Click **Review data…** to sample the saved annotations. Check the training
+   and validation image counts, eligible patches and warnings for each class.
+   Classification and balanced segmentation count patches by dominant class.
+   Capped segmentation counts each class present, so totals can overlap.
+5. Choose **Start training** or **Back to setup**. Going back keeps the
+   exported annotations and sampling summary. Each run has its own folder under
+   `<project>/tiatoolbox-training/`. Keep `model_config.yaml` and
+   `best_model_weights.pth` together when moving a model.
+
+Both **Train model…** buttons open the same window. Closing it hides the
+window while a job is running. Reopen it to see progress or cancel the job.
+
+#### Follow training and review results
+
+**Results** opens automatically when training starts. The patch counts appear
+after sampling and the chart updates after each completed epoch. The time
+estimate uses up to five recent epochs and skips the first one, which can
+include worker startup.
+
+- Choose **Loss** to compare training and validation. A falling training loss
+  alongside a rising validation loss can indicate overfitting.
+- For segmentation, choose **Dice** or **IoU** and select **All classes** or
+  one class. The checkpoint summary always refers to the metric chosen in
+  setup. For classification, choose **Accuracy** or **Macro F1**.
+- Click or drag on the graph, or use the epoch control to inspect the scores
+  below it. **View best** jumps to the selected checkpoint. **Latest** follows
+  new epochs as they finish. A dash means a score was unavailable or undefined.
+- **Run this model…** opens the saved best checkpoint in the inference window
+  with **Current image** selected. Review the settings and click **Run**.
+  Moving along the graph changes which scores you see. It does not select
+  different weights. The button appears once training has stopped and a
+  confirmed checkpoint, model configuration and weights are available.
+- **Show folder** opens the run's files. To revisit a run later, choose
+  **Extensions → TIAToolbox → Train model… → Open run…** and pick the folder
+  containing `training_config.json` and `history.json`. This works without the
+  original project, slides or Python runtime. Older runs only show the metrics
+  they recorded.
+
+#### Classes and unlabelled regions
+
+The class list counts saved area annotations and preserves full class names,
+including parent classes. QuPath's ignored classes start unchecked. Use
+**Refresh** after saving edits. **Review data** checks open images for unsaved
+changes to the selected area annotations. Changes to image names or image type
+alone do not block training. Tagged TIAToolbox predictions are excluded by
+default. Enable their inclusion only after reviewing them.
+
+Patch classification needs at least two classes. Segmentation normally adds
+background as class 0 and learns it from unlabelled pixels inside sampled
+patches. In this mode one annotated class is sufficient and the name
+`Background` is reserved for the automatic background class.
+
+For partial annotations, select **Ignore unlabelled pixels**. Select at least
+two tissue classes. The extension excludes unlabelled pixels from the loss,
+Dice and IoU using target value 255. Class 0 is the first selected class in
+the project's class list. Additional classes follow in alphabetical order.
+The dialog shows the exact mapping. Only selected annotations are exported.
+Unclassified annotations do not erase overlapping selected annotations.
+
+#### Sampling and validation
+
+- **Split metadata key** can name a project image metadata field such as
+  `split`. Give each participating image the value `train` or `val`.
+  Missing or unrecognised values stop the run. Leave the key blank for a
+  seeded random split by image.
+  Entries referencing the same source file stay together. Conflicting
+  metadata for those entries stops the run.
+  **Validation (%)** specifies the percentage held out (0–90). Enter `20` for
+  20%. Zero trains on all images in random split mode.
+- **Group metadata key** can name a patient, case or source identifier such
+  as `patient_id`. Supply an ID on every participating image. IDs are trimmed
+  and case-sensitive. Random splitting holds out whole groups, so the image
+  percentage can differ from the requested percentage. With an explicit split,
+  the extension rejects groups assigned to both training and validation.
+- **Cap per class per slide** samples up to the requested number for each
+  class on each training image. The validation cap is one quarter of this
+  number, with a minimum of one.
+- **Balance classes** first finds the class covering the largest fraction
+  of each patch on the fixed grid. A minimum fraction of `0.05` requires a
+  single class to cover at least 5% of the whole patch. The training sampler
+  draws the requested number of patches per epoch with replacement, weighting
+  each patch by the inverse frequency of its dominant class. Validation uses
+  every eligible held-out patch once, with no balancing or cap.
+
+#### Augmentation and optimisation
+
+**Light** applies TIAToolbox's paired training augmentation. **Patch jitter**
+shifts training patches by up to the chosen number of pixels at the training
+resolution. Eligibility is computed before jitter. Validation stays on the
+original grid without augmentation. If jitter moves every sampled target off
+its labels in an epoch, training stops before that epoch can be selected.
+Reduce jitter or use zero to keep patches on their original grid.
+
+Choose Adam or AdamW, a weight decay and either a fixed learning rate or
+cosine decay over the requested epochs. The default saves the lowest
+validation loss, falling back to training loss when there is no validation
+set. For segmentation with validation, **Highest validation Dice** selects
+the checkpoint with the best macro Dice.
+
+Each loader uses four workers by default. Enabling validation can keep eight
+workers in memory between epochs. The first epoch can take longer on Windows.
+Reduce **Workers per loader** on memory-constrained systems, or set it to
+`0` to load patches in the main process.
+
+#### Segmentation models and inference
+
+**Efficient U-Net** requires a patch size divisible by 32. Its inference
+stride follows the training stride up to the patch size to avoid gaps.
+
+**Compact U-Net** takes RGB input and predicts a label at every
+training pixel. Use a patch size divisible by eight. The **Inference margin**
+discards context at each edge only during prediction. For example, a 256 px
+patch with a 32 px margin yields a 192 px output and inference stride.
+Training stride remains independent. Disable automatic tissue masking when
+predicting the whole area of an already cropped region.
+
+The extension reloads CompactUNet automatically. To load this architecture
+in Python outside QuPath, install the matching sidecar package and use
+`load_trained_model(run_dir, model=CompactUNet)` after importing
+`CompactUNet` from `qupath_tiatoolbox.compact_unet` and
+`load_trained_model` from `tiatoolbox.models.training`.
+
+#### Run files
+
+| File | Contents |
+|---|---|
+| `training_request.json` | Original request, class mapping, slide paths and split assignments |
+| `training_config.json` | Resolved options, grid and eligible patch counts, monitored metric and best epoch |
+| `history.json` | Learning rate, loss, timing and available metrics per epoch, including per-class segmentation scores |
+| `model_config.yaml` and `best_model_weights.pth` | Inference configuration and selected weights |
+| `last.ckpt` | Latest TIAToolbox trainer checkpoint |
+
+The history and best-epoch summary update after each complete epoch.
+Undefined metric values are saved as JSON `null`. Keep the source images and
+exported annotations if you want to repeat training. Different hardware or
+changes to polygon coordinates can affect results even with the same seed.
+
+TIAToolbox 2.2.1 uses the same native model export as the PR #1178 runtime.
+Models from that runtime can be opened directly. Models from the earlier
+`training_artifact.json` prototype require retraining.
+
+### Run a model
 
 1. Open a whole-slide image (or a QuPath project).
 2. **Extensions → TIAToolbox → Run TIAToolbox…**
-3. Choose a model and device (`cpu`, `cuda`, or `mps`), adjust batch size
-   if needed.
-4. Choose the **Run on** scope:
-   - **Current image** — runs on the active viewer.
-   - **All project images** — iterates every entry in the open project,
-     saving the resulting hierarchy back into each `.qpdata` so results
-     survive a crash mid-batch.
-5. Click **Run**. Progress is shown per image. Click **Cancel** to stop at
-   the next image.
+3. Choose a pretrained model or select **Use a trained TIAToolbox model** and
+   browse to the training run folder. The saved configuration supplies the task,
+   classes and resolution. Choose a device (`cpu`, `cuda`, or `mps`) and batch size.
+4. Choose the **Run on** scope.
+   - **Current image** runs on the active viewer. If this image already has
+     tagged predictions from the same model name, keep them all (the default)
+     or select a specific run to replace. Replacement also removes any edits
+     to those tagged objects. Cancelled, failed or empty predictions leave the
+     old run intact. Save the image to keep your changes.
+   - **All project images** — saves predictions to each project entry in turn.
+     Save open images first. The batch uses the open viewer's hierarchy and
+     skips entries with unsaved edits or conflicting views. Batches always
+     append predictions. Repeating a batch can create duplicates.
+5. Click **Run**. For project runs, check the image count before confirming.
+   For a trained model with a known resolution and calibrated project images,
+   the dialog estimates tiles from the saved image sizes and prediction stride.
+   A tissue mask can reduce the number processed.
 
-The first run for a given model downloads its pretrained weights from the
-HuggingFace repository `TIACentre/TIAToolbox_pretrained_weights`.
+**Cancel** stops queued work and discards pending imports. Predictions already
+added remain in place. A model call or contour tracing can take time to finish
+before cancellation takes effect.
+
+The first run of a pretrained model downloads its weights from Hugging Face.
+
+#### Interpreting the results
+
+Try one representative image before a large segmentation batch. A fragmented
+mask can produce thousands of contours. The status line shows the current
+phase, elapsed time and progress while checking those regions.
+
+Trained Efficient U-Net models now use TIAToolbox's native decision rule.
+Earlier builds applied an extra confidence threshold and smoothed the mask,
+so rerunning the same model can change its output. Automatic tissue masking
+remains a separate option.
+
+- **Repaired** and **skipped during export** describe the extension's geometry
+  checks after TIAToolbox traces contours. The extension repairs invalid polygons
+  where possible and excludes unusable shapes and fragments smaller than four
+  square pixels in the original image coordinates.
+- **Clipped** counts imported objects trimmed to the displayed image.
+  **Outside** counts objects with no visible geometry. Clipping happens in
+  QuPath, leaving the exported coordinates on disk unchanged. Measurements
+  supplied by a model retain their original values.
 
 ### Scripting
 
-The extension exposes a Groovy-friendly API. Four templates are
+The extension exposes a Groovy-friendly API. Three templates are
 shipped under **Extensions → TIAToolbox → Script templates**:
 
 - **Patch classification**: `resnet18-kather100k` on the current image.
@@ -87,6 +286,17 @@ available for batch loops. The Python path used is the uv-managed runtime
 installed by the extension, unless overridden with `.pythonExecutable(...)`
 on the builder.
 
+To run a trained classifier or segmentor, pass the run directory or the path
+to `model_config.yaml` using the same builder.
+
+```groovy
+TIAToolbox.builder()
+    .artifactPath("/path/to/tiatoolbox-training/my-run")
+    .device("cpu")
+    .build()
+    .run()
+```
+
 ### Models included
 
 | Model | Engine | Output |
@@ -95,6 +305,9 @@ on the builder.
 | `resnet18-pcam` | PatchPredictor | Binary lymph-node metastasis classification (tumor vs. negative). |
 | `resnet34-idars-msi` | PatchPredictor | IDaRS microsatellite-instability biomarker prediction (MSS / MSI). |
 | `fcn-tissue_mask` | SemanticSegmentor | Foreground tissue / background mask. |
+| `efficientunet-tissue_mask` | SemanticSegmentor | Tissue mask at 8 µm/pixel. |
+| `grandqc_tissue_detection` | SemanticSegmentor | Tissue mask at 10 µm/pixel. |
+| `fcn_resnet50_unet-bcss` | SemanticSegmentor | Breast cancer tissue segmentation (5 classes). |
 | `hovernet_fast-pannuke` | MultiTaskSegmentor | Per-nucleus polygons with 6 type classes (PanNuke). |
 | `hovernetplus-oed` | MultiTaskSegmentor | Nuclei + epithelial layer segmentation, OED dataset. |
 | `KongNet_CoNIC_1` | NucleusDetector | KongNet 6-class nucleus point detection on colorectal H&E (CoNIC). |
@@ -112,7 +325,7 @@ faster option when you only need cell counts or density — for full nucleus
 masks, use a MultiTaskSegmentor model instead.
 
 The list is curated from tiatoolbox's
-[`pretrained_model.yaml`](https://github.com/TissueImageAnalytics/tiatoolbox/blob/master/tiatoolbox/data/pretrained_model.yaml).
+[`pretrained_model.yaml`](https://github.com/TissueImageAnalytics/tiatoolbox/blob/v2.2.1/tiatoolbox/data/pretrained_model.yaml).
 To add or remove models, edit
 [`src/main/resources/qupath/ext/tiatoolbox/ui/models.json`](src/main/resources/qupath/ext/tiatoolbox/ui/models.json)
 and rebuild the JAR. Any pretrained
@@ -126,31 +339,49 @@ model accepted by the corresponding tiatoolbox engine works (see
 From a clone of this repo:
 
 ```bash
-./gradlew clean jar
-# → build/libs/qupath-extension-tiatoolbox-<version>.jar
+./gradlew jar
+# → build/libs/qupath-extension-tiatoolbox-0.7.0.jar
 ```
 
-Add the JAR into QuPath using whichever you prefer:
+For a manual upgrade, remove the previous TIAToolbox extension from
+**Extensions → Manage extensions** so QuPath loads only one copy. Drag the
+new JAR onto the QuPath window, or copy it into
+`<QuPath user directory>/extensions/`. The user directory is shown under
+**Edit → Preferences**.
 
-- **Drag-and-drop** the JAR onto the running QuPath window, or
-- **Copy** the JAR into the QuPath user-extensions folder. By default this
-  is `<QuPath dir>/extensions/` (The exact path is shown under
-  **Edit → Preferences → User directory**). 
-  QuPath auto-loads any JAR placed in this folder. 
-  
-Then, restart QuPath.
+Restart QuPath and [install or refresh the Python runtime](#python-setup).
+
+### TIAToolbox version
+
+The `tiatoolbox==2.2.1` dependency in
+[`runtime/pyproject.toml`](runtime/pyproject.toml) selects the PyPI release
+for the managed runtime and CI. To update TIAToolbox, change the version there,
+rebuild the JAR and re-install the runtime in QuPath. On Windows and Linux the
+default runtime selects CUDA 12.8 PyTorch wheels. To develop against a checkout,
+choose a local path or Git URL under **Advanced**. The checkout's dependency and
+package index settings then determine the PyTorch build.
 
 ### Tests
 
-Unit tests cover the pure logic on both sides (JSON wire format, coordinate
-math, GeoJSON relabelling) and need no models or GPU.
+Run the Java tests from the repository root.
 
 ```bash
-./gradlew test                                     # Java
-cd python && pip install --group test && pytest    # Python
+./gradlew test
 ```
 
+The Python suite covers the wire format, CPU training, model reload and WSI
+inference on synthetic images. To run it against the same TIAToolbox release
+as QuPath, stage the bundled runtime in a test directory. From the repository
+root in Bash (including Git Bash on Windows), run
 
+```bash
+./gradlew copyRuntimeTemplate copySidecarSources
+mkdir -p build/test-runtime
+cp -R build/generated/runtime/qupath/ext/tiatoolbox/runtime/{pyproject.toml,sidecar} build/test-runtime/
+uv sync --project build/test-runtime
+uv pip install --python build/test-runtime/.venv --group python/pyproject.toml:test
+uv run --project build/test-runtime --no-sync python -I -X utf8 -m pytest python
+```
 
 ### Architecture
 
@@ -177,9 +408,18 @@ it. The sidecar is restarted only if the
 configured Python interpreter changes, and is shut down via a JVM hook on
 QuPath exit.
 
-Per call, the sidecar invokes the matching tiatoolbox engine with
+For training, `TIAToolbox.train(request, listener)` uses this same bridge.
+The sidecar converts project GeoJSON to annotation stores, samples labelled
+patches, then calls `listener.confirmTraining(previewJson)`. The default
+implementation accepts the sample for unattended scripts. Returning false
+stops before fitting. After approval the prepared dataset goes directly to
+the TIAToolbox trainer with a `ModelExport`.
+
+For inference, the sidecar invokes the matching TIAToolbox engine with
 `output_type="qupath"`, which writes a GeoJSON output file. Java reads that file
-and adds the objects to the QuPath hierarchy.
+and tags imported objects with `tiatoolbox.model` and `tiatoolbox.run` in
+QuPath object metadata. Use `InferenceTarget.forProject(gui, project, entry)`
+as in the batch script to check open viewers and save the results.
 
 
 ### Repository layout
@@ -199,6 +439,8 @@ and adds the objects to the QuPath hierarchy.
 │   │   │   ├── TiaRunner.java               # Java view of the Python TIATask interface
 │   │   │   ├── InferenceRequest.java        # JSON sent to Python
 │   │   │   ├── InferenceResponse.java       # JSON returned by Python
+│   │   │   ├── TrainingRequest.java         # slides, classes and training settings
+│   │   │   ├── TrainingResponse.java        # exported model and sample counts
 │   │   │   ├── ProgressListener.java        # status / heartbeat callbacks (Python → Java)
 │   │   │   └── ResultImporter.java          # GeoJSON → QuPath hierarchy, reapplies PathClass
 │   │   ├── install/                         # uv-managed runtime installation
@@ -209,6 +451,10 @@ and adds the objects to the QuPath hierarchy.
 │   │       ├── RuntimeInstallController.java
 │   │       ├── TIACommand.java
 │   │       ├── TIAController.java
+│   │       ├── TrainingCommand.java
+│   │       ├── TrainingController.java
+│   │       ├── TrainingPlan.java             # class mapping and split validation
+│   │       ├── TrainedModelInfo.java
 │   │       ├── TIAPrefs.java
 │   │       └── ModelInfo.java
 │   └── resources/
@@ -218,7 +464,7 @@ and adds the objects to the QuPath hierarchy.
 │           │   ├── PatchClassification.groovy
 │           │   ├── NucleusSegmentation.groovy
 │           │   └── BatchProcessProject.groovy
-│           └── ui/{tiatoolbox_control.fxml, runtime_install.fxml, strings.properties, models.json}
+│           └── ui/{tiatoolbox_control.fxml, training.fxml, runtime_install.fxml, strings.properties, models.json}
 ├── runtime/
 │   └── pyproject.toml                       # uv-managed runtime environment
 └── python/
@@ -227,7 +473,10 @@ and adds the objects to the QuPath hierarchy.
         ├── __init__.py
         ├── __main__.py                      # python -m qupath_tiatoolbox
         ├── bridge.py                        # Py4J ClientServer entry point
-        └── runners.py                       # engine dispatch
+        ├── compact_unet.py                  # inference-only centre crop
+        ├── runners.py                       # engine dispatch
+        ├── semantic.py                      # contour export and geometry checks
+        └── training.py                      # sampling, training and model export
 ```
 
 ### Wire protocol
@@ -239,6 +488,9 @@ and
 [`InferenceResponse.java`](src/main/java/qupath/ext/tiatoolbox/core/InferenceResponse.java)
 on the Java side, and consumed by `runners.run_engine` on the Python side.
 Both sides share one open Py4J connection across calls.
+For trained models, `artifact_path` points to the run directory or YAML file.
+The sidecar calls `load_trained_model` and selects the engine from the exported
+IO configuration. The `engine`, `model` and `classes` fields are optional in this case.
 
 ```jsonc
 // request: Java → Python

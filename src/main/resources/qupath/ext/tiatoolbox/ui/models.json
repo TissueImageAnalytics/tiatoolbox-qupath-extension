@@ -5,15 +5,15 @@
     "task": "Patch classification",
     "description": "Colorectal tissue type classification (9 classes) at 0.5 mpp, 224x224 patches.",
     "classes": [
-      "Adipose",
       "Ignore*",
+      "Normal mucosa",
       "Necrosis",
-      "Immune cells",
+      "Tumor",
+      "Adipose",
       "Mucus",
       "Smooth muscle",
-      "Normal mucosa",
       "Stroma",
-      "Tumor"
+      "Immune cells"
     ]
   },
   {
@@ -48,15 +48,15 @@
     "name": "efficientunet-tissue_mask",
     "engine": "semantic_segmentor",
     "task": "Semantic segmentation",
-    "description": "EfficientUNet tissue/background mask; newer/cleaner alternative to fcn-tissue_mask.",
-    "classes": ["Tissue"]
+    "description": "EfficientUNet tissue and background segmentation at 8 mpp.",
+    "classes": ["Background", "Tissue"]
   },
   {
     "name": "grandqc_tissue_detection",
     "engine": "semantic_segmentor",
     "task": "Semantic segmentation",
-    "description": "GrandQC tissue detection; high-precision tissue vs. background (Dice 0.957).",
-    "classes": ["Tissue", "Background"]
+    "description": "GrandQC tissue and background segmentation at 10 mpp.",
+    "classes": ["Background", "Tissue"]
   },
   {
     "name": "hovernet_fast-pannuke",
@@ -83,7 +83,7 @@
     "name": "KongNet_Det_MIDOG_1",
     "engine": "nucleus_detector",
     "task": "Nucleus detection",
-    "description": "KongNet mitotic-figure detector trained on MIDOG; H&E, ~0.25 mpp. Outputs point detections.",
+    "description": "KongNet mitotic-figure detector trained on MIDOG H&E at 0.5 mpp. Outputs point detections.",
     "classes": ["Mitotic figure"]
   },
   {

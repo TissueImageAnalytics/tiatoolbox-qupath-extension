@@ -62,18 +62,6 @@ class TestScaleBound:
         assert runners._scale_bound_ceil(-5, 100, 10) == 0
 
 
-class TestNumClassesFromDict:
-    def test_empty_is_one(self):
-        assert runners._num_classes_from_dict({}) == 1
-
-    def test_max_key_plus_one(self):
-        assert runners._num_classes_from_dict({0: "a", 1: "b"}) == 2
-        assert runners._num_classes_from_dict({0: "a", 3: "b"}) == 4
-
-    def test_string_keys_are_coerced(self):
-        assert runners._num_classes_from_dict({"0": "a", "2": "b"}) == 3
-
-
 class TestFlattenPaths:
     def test_walks_nested_structures(self):
         from pathlib import Path
@@ -98,17 +86,17 @@ class TestCollectGeojsonPaths:
 
         assert found == [geojson]
 
-    def test_falls_back_to_timestamp_suffixed_sibling(self, tmp_path):
+    def test_fallback_cannot_import_predictions_from_another_run(self, tmp_path):
         out_dir = tmp_path / "run"
         out_dir.mkdir()
-        sibling = tmp_path / "run_2026-01-01"  # tiatoolbox appends a timestamp
+        sibling = tmp_path / "run_2026-01-01"
         sibling.mkdir()
         geojson = sibling / "0.geojson"
         geojson.write_text("{}")
 
         found = runners._collect_geojson_paths(None, out_dir)
 
-        assert geojson in found
+        assert found == []
 
 
 class TestRelabelGeojson:
@@ -144,18 +132,130 @@ class TestLoad:
             runners._load("not_an_engine")
 
 
+class TestRunEngine:
+    @pytest.mark.parametrize("mask", [True, False])
+    def test_mask_hint_only_for_automatic_filtering(self, tmp_path, monkeypatch, mask):
+        class NoPatches:
+            def __init__(self, **kwargs):
+                pass
+
+            def run(self, **kwargs):
+                raise ValueError("No patch coordinates remain after filtering.")
+
+        monkeypatch.setattr(runners, "_load", lambda _: NoPatches)
+        slide = tmp_path / "blank.svs"
+        slide.touch()
+        match = "masking turned off" if mask else "No patch coordinates remain"
+        with pytest.raises(ValueError, match=match):
+            runners.run_engine(
+                wsi_path=str(slide), save_dir=str(tmp_path / "out"), auto_get_mask=mask
+            )
+
+    def test_never_overwrites_an_existing_run(self, tmp_path):
+        slide = tmp_path / "slide.svs"
+        slide.touch()
+        output = tmp_path / "out"
+        output.mkdir()
+        previous = output / "slide.json"
+        previous.write_text("previous predictions")
+        with pytest.raises(ValueError, match="empty output directory"):
+            runners.run_engine(wsi_path=str(slide), save_dir=str(output))
+        assert previous.read_text() == "previous predictions"
+
+    def test_nucleus_labels_leave_epithelial_layers_intact(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        wsi = tmp_path / "slide.svs"
+        wsi.touch()
+        output = tmp_path / "out" / "slide_layer_segmentation.json"
+        layers = {1: "Other Tissue", 2: "Basal Epithelium"}
+
+        class Segmentor:
+            def __init__(self, **kwargs):
+                self.model = SimpleNamespace(class_dict={
+                    "nuclei_segmentation": {1: "Other", 2: "Epithelial"},
+                    "layer_segmentation": layers,
+                })
+
+            def run(self, *, class_dict, **kwargs):
+                output.parent.mkdir()
+                assert class_dict["nuclei_segmentation"][2] == "Epithelial nucleus"
+                assert class_dict["layer_segmentation"] == layers
+                feature = {
+                    "properties": {
+                        "classification": {"name": layers[2]},
+                        "class_value": 2,
+                    }
+                }
+                output.write_text(json.dumps({"features": [feature]}))
+                return {wsi: [output]}
+
+        monkeypatch.setattr(runners, "_load", lambda engine: Segmentor)
+        runners.run_engine(
+            engine="multi_task_segmentor",
+            model="hovernetplus-oed",
+            wsi_path=str(wsi),
+            save_dir=str(output.parent),
+            classes=["Background", "Other", "Epithelial nucleus"],
+        )
+        feature = json.loads(output.read_text())["features"][0]
+        assert feature["properties"]["classification"]["name"] == "Basal Epithelium"
+
+    @pytest.mark.parametrize("trained", [False, True])
+    def test_export_uses_saved_model_config_and_labels(self, tmp_path, monkeypatch, trained):
+        wsi = tmp_path / "slide.svs"
+        wsi.touch()
+        output = tmp_path / "out" / "slide.json"
+        export = tmp_path / "model_config.yaml"
+        saved_model, config = object(), object()
+
+        def load_export(path):
+            assert path == export
+            return "patch_predictor", saved_model, config
+
+        class Predictor:
+            def __init__(self, *, model, **kwargs):
+                assert model == (saved_model if trained else "pretrained")
+
+            def run(self, **kwargs):
+                assert not kwargs["overwrite"]
+                output.parent.mkdir()
+                assert kwargs.get("ioconfig") is (config if trained else None)
+                assert kwargs["output_type"] == "qupath"
+                assert kwargs["patch_mode"] is False
+                assert kwargs["auto_get_mask"] is False
+                feature = {
+                    "class_value": 0,
+                    "properties": {"classification": {"name": "Saved"}},
+                }
+                output.write_text(json.dumps({"features": [feature]}))
+                return {wsi: output}
+
+        def load_engine(engine):
+            assert engine == "patch_predictor"
+            return Predictor
+
+        monkeypatch.setattr(runners, "_load", load_engine)
+        monkeypatch.setattr(runners, "_load_training_export", load_export)
+        result = runners.run_engine(
+            engine="" if trained else "patch_predictor",
+            model="pretrained",
+            artifact_path=str(export) if trained else None,
+            wsi_path=str(wsi),
+            save_dir=str(output.parent),
+            classes=["Override"],
+            auto_get_mask=False,
+        )
+        assert result == {"geojson": [str(output)]}
+        feature = json.loads(output.read_text())["features"][0]
+        expected = "Saved" if trained else "Override"
+        assert feature["properties"]["classification"]["name"] == expected
+
+
 class TestNumpyHelpers:
-    def test_training_preproc_scales_integers(self):
-        out = runners._qupath_training_preproc(np.array([0, 255], dtype=np.uint8))
-        assert out.dtype == np.float32
-        np.testing.assert_allclose(out, [0.0, 1.0])
-
-    def test_training_preproc_passes_floats_through(self):
-        out = runners._qupath_training_preproc(np.array([0.25, 0.5], dtype=np.float64))
-        assert out.dtype == np.float32
-        np.testing.assert_allclose(out, [0.25, 0.5])
-
-    def test_class_score_map_without_probabilities(self):
-        labels = np.array([[0, 1], [2, 1]])
-        score = runners._class_score_map(labels, None, class_id=1)
-        np.testing.assert_array_equal(score, [[0.0, 1.0], [0.0, 1.0]])
+    def test_masked_pixels_remain_distinct_from_foreground_zero(self):
+        probabilities = np.array([[[0.9, 0.1], [0.0, 0.0], [0.2, 0.8]]])
+        result = runners._exclude_masked_pixels(
+            probabilities, postproc=lambda x: x.argmax(axis=-1), masked_id=2
+        )
+        np.testing.assert_array_equal(result, [[0, 2, 1]])

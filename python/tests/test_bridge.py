@@ -1,12 +1,13 @@
 """Unit tests for the pure logic in ``qupath_tiatoolbox.bridge``.
 
 Covers the error-payload shape, request validation, and the listener
-dispatch helper. The happy path of ``runInference`` is not tested here as it
-needs a real tiatoolbox engine.
+dispatch helper, including inference requests for a saved model.
 """
 
 import json
 import threading
+
+import pytest
 
 from qupath_tiatoolbox import bridge
 from qupath_tiatoolbox.bridge import TIATask
@@ -38,8 +39,75 @@ class TestTaskState:
         task.cancelTraining()
         assert task._training_cancel.is_set()
 
+    def test_stop_arriving_before_training_dispatch(self):
+        class Cancelled:
+            def isCancelled(self):
+                return True
+
+        task = TIATask(threading.Event())
+        task.cancelTraining()
+        result = json.loads(task.runTraining("{}", Cancelled()))
+        assert result["status"] == "error"
+        assert "TrainingCancelled" in result["message"]
+        assert not task._training_cancel.is_set()
+
+    def test_back_to_setup_is_not_logged_as_failure(self, monkeypatch, caplog):
+        from qupath_tiatoolbox import training
+
+        def decline(*args, **kwargs):
+            raise training.TrainingCancelled("Back to setup")
+
+        monkeypatch.setattr(training, "run_training", decline)
+        task = TIATask(threading.Event())
+        result = json.loads(task.runTraining("{}", None))
+        assert result["message"] == "TrainingCancelled: Back to setup"
+        assert "Training failed" not in caplog.text
+
 
 class TestRunInferenceValidation:
+    def test_export_progress_and_cancellation(self, monkeypatch, caplog):
+        messages = []
+
+        class Listener:
+            def onStatus(self, message):
+                messages.append(message)
+
+            def isCancelled(self):
+                return "Checking regions" in messages
+
+        def run_export(*, on_status, **kwargs):
+            on_status("Checking regions")
+            on_status("Writing regions")
+            pytest.fail("Cancelled run continued to save")
+
+        monkeypatch.setattr(bridge.runners, "run_engine", run_export)
+        request = {"wsi_path": "slide.tiff", "save_dir": "results", "artifact_path": "model"}
+        task = TIATask(threading.Event())
+        result = json.loads(task.runInference(json.dumps(request), Listener()))
+        assert result["status"] == "error"
+        assert "Inference cancelled" in result["message"]
+        assert messages[-1] == "Checking regions"
+        assert "Inference failed" not in caplog.text
+
+    @pytest.mark.parametrize(("options", "workers"), [({}, 4), ({"num_workers": 0}, 0)])
+    def test_training_export_needs_no_model_or_engine(self, monkeypatch, options, workers):
+        task = TIATask(threading.Event())
+        request = {
+            "wsi_path": "slide.svs",
+            "save_dir": "results",
+            "artifact_path": "run/model_config.yaml",
+            **options,
+        }
+
+        def run_export(**kwargs):
+            assert kwargs["artifact_path"] == request["artifact_path"]
+            assert kwargs["num_workers"] == workers
+            return {"geojson": ["results/slide.json"]}
+
+        monkeypatch.setattr(bridge.runners, "run_engine", run_export)
+        payload = json.loads(task.runInference(json.dumps(request), listener=None))
+        assert payload == {"status": "ok", "geojson": ["results/slide.json"]}
+
     def test_invalid_json_returns_error(self):
         task = TIATask(threading.Event())
         payload = json.loads(task.runInference("{not json", listener=None))

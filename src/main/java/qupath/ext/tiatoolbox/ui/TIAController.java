@@ -1,19 +1,19 @@
 package qupath.ext.tiatoolbox.ui;
 
-import com.google.gson.JsonElement;
-import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 import javafx.application.Platform;
 import javafx.beans.binding.Bindings;
-import javafx.beans.property.SimpleObjectProperty;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import javafx.collections.transformation.FilteredList;
 import javafx.concurrent.Task;
 import javafx.fxml.FXML;
+import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
+import javafx.scene.control.ButtonBar;
+import javafx.scene.control.ButtonType;
 import javafx.scene.control.CheckBox;
 import javafx.scene.control.ChoiceBox;
+import javafx.scene.control.ChoiceDialog;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.Hyperlink;
 import javafx.scene.control.Label;
@@ -34,17 +34,16 @@ import qupath.ext.tiatoolbox.install.RuntimePaths;
 import qupath.fx.dialogs.Dialogs;
 import qupath.lib.gui.QuPathGUI;
 import qupath.lib.gui.tools.GuiTools;
-import qupath.lib.images.ImageData;
-import qupath.lib.projects.ProjectImageEntry;
+import qupath.lib.objects.PathObject;
 
-import java.awt.image.BufferedImage;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.text.MessageFormat;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.ResourceBundle;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.CancellationException;
 
 /**
  * Backs {@code tiatoolbox_control.fxml}. Wires UI state, prefs, and the
@@ -81,7 +80,7 @@ public class TIAController {
     private QuPathGUI qupath;
     private RuntimeInstallCommand runtimeInstallCommand;
     private TrainingCommand trainingCommand;
-    private final AtomicReference<Task<Integer>> currentTask = new AtomicReference<>();
+    private InferenceTask currentTask;
     /** Results folder of the most recent run, for the "Open results folder" link. */
     private Path lastResultsDir;
 
@@ -89,10 +88,10 @@ public class TIAController {
     private final ObservableList<ModelInfo> allModels =
             FXCollections.observableArrayList(ModelInfo.loadBundled());
 
-    public void setQuPath(QuPathGUI qupath) {
+    void setQuPath(QuPathGUI qupath, TrainingCommand training, RuntimeInstallCommand installer) {
         this.qupath = qupath;
-        this.runtimeInstallCommand = new RuntimeInstallCommand(qupath, this::refreshRuntimeBanner);
-        this.trainingCommand = new TrainingCommand(qupath);
+        this.runtimeInstallCommand = installer;
+        this.trainingCommand = training;
         // Disable "All project images" when no project is open. The binding
         // tracks live changes so opening a project mid-dialog enables it.
         scopeProject.disableProperty().bind(qupath.projectProperty().isNull());
@@ -119,6 +118,9 @@ public class TIAController {
         artifactCheckBox.selectedProperty().addListener((obs, old, selected) -> updateModelDescription());
         artifactField.textProperty().addListener((obs, old, text) -> updateModelDescription());
 
+        var statusTip = new javafx.scene.control.Tooltip();
+        statusTip.textProperty().bind(statusLabel.textProperty());
+        statusLabel.setTooltip(statusTip);
         refreshRuntimeBanner();
         updateModelDescription();
     }
@@ -279,13 +281,13 @@ public class TIAController {
     }
 
     /** Show or hide the "runtime not installed" banner and wire Run availability. */
-    private void refreshRuntimeBanner() {
+    void refreshRuntimeBanner() {
         var runtimeReady = RuntimePaths.installedPython() != null;
         runtimeMissingBox.setVisible(!runtimeReady);
         runtimeMissingBox.setManaged(!runtimeReady);
 
         runButton.disableProperty().unbind();
-        if (!runtimeReady) {
+        if (!runtimeReady || currentTask != null) {
             runButton.setDisable(true);
         } else {
             runButton.disableProperty().bind(Bindings.createBooleanBinding(() -> {
@@ -306,16 +308,26 @@ public class TIAController {
     private void onOpenInstaller() {
         if (runtimeInstallCommand == null) return;
         runtimeInstallCommand.run();
-        // The installer runs asynchronously; re-check banner state next time
-        // the user reopens the dialog. As a courtesy, refresh now too — the
-        // banner will continue to show until the install completes.
-        refreshRuntimeBanner();
     }
 
     @FXML
     private void onTrainModel() {
         if (trainingCommand == null) return;
         trainingCommand.run();
+    }
+
+    /** Prepare the saved checkpoint for review without starting inference or replacing an active job. */
+    boolean selectTrainedModel(Path run) throws java.io.IOException {
+        if (currentTask != null) return false;
+        TrainedModelInfo.readComplete(run);
+        scopeCurrent.setSelected(true);
+        artifactField.setText(run.toString());
+        artifactCheckBox.setSelected(true);
+        hideResultsLink();
+        progressBar.setProgress(0);
+        statusLabel.setText(RES.getString("ui.status.idle"));
+        refreshRuntimeBanner();
+        return true;
     }
 
     @FXML
@@ -335,9 +347,9 @@ public class TIAController {
 
     @FXML
     private void onCancel() {
-        var task = currentTask.get();
-        if (task != null) {
-            task.cancel(true);
+        if (currentTask != null) {
+            cancelButton.setDisable(true);
+            currentTask.stop();
         }
     }
 
@@ -353,23 +365,28 @@ public class TIAController {
         if (!useArtifact && model == null) {
             return;
         }
-        var artifactPath = selectedArtifactPath();
+        var artifactPath = useArtifact ? selectedArtifactPath() : null;
         if (useArtifact && artifactPath == null) {
             Dialogs.showErrorMessage(RES.getString("title"), RES.getString("error.artifact-not-set"));
             return;
         }
-        if (useArtifact && !Files.isRegularFile(artifactPath)) {
-            Dialogs.showErrorMessage(
-                    RES.getString("title"),
-                    MessageFormat.format(
-                            RES.getString("ui.artifact.description.missing"),
-                            artifactPath));
-            return;
+        TrainedModelInfo info = null;
+        if (useArtifact) {
+            try {
+                info = TrainedModelInfo.readComplete(artifactPath);
+            } catch (Exception e) {
+                Dialogs.showErrorMessage(RES.getString("title"), e instanceof java.io.IOException
+                        ? e.getMessage() : MessageFormat.format(RES.getString("ui.artifact.description.invalid"), artifactPath));
+                return;
+            }
         }
-        var batch = resolveScope();
+        var runLabel = useArtifact ? selectedArtifactLabel() : model.name();
+        var batch = resolveScope(runLabel);
         if (batch == null || batch.isEmpty()) {
             return;
         }
+
+        if (scopeProject.isSelected() && !confirmBatch(batch, runLabel, info, model)) return;
 
         var builder = TIAToolbox.builder()
                 .device(deviceChoice.getValue())
@@ -381,15 +398,15 @@ public class TIAController {
             builder.model(model.name());
         }
         var runner = builder.build();
-        var runLabel = useArtifact ? selectedArtifactLabel() : model.name();
 
-        var task = inferenceTask(batch, runLabel, runner);
-        currentTask.set(task);
+        var task = new InferenceTask(batch, runLabel, runner);
+        currentTask = task;
+        statusLabel.textProperty().bind(task.messageProperty());
 
         runButton.disableProperty().unbind();
         runButton.disableProperty().set(true);
         cancelButton.setDisable(false);
-        progressBar.setProgress(0.0);
+        progressBar.progressProperty().bind(task.progressProperty());
         hideResultsLink();
 
         var th = new Thread(task, "tiatoolbox-run");
@@ -397,117 +414,162 @@ public class TIAController {
         th.start();
     }
 
+    private boolean confirmBatch(List<InferenceTarget> batch, String modelName,
+                                 TrainedModelInfo info, ModelInfo model) {
+        boolean regions = info == null ? !"patch_predictor".equals(model.engine())
+                : "training.task.semantic-segmentation".equals(info.taskKey());
+        var message = new StringBuilder(MessageFormat.format(RES.getString("ui.batch.model"), modelName));
+        if (info != null && info.grid() != null) {
+            long total = 0;
+            for (var entry : batch) {
+                long tiles = entry.estimatedTiles(info.grid());
+                if (tiles <= 0) {
+                    total = 0;
+                    break;
+                }
+                total += tiles;
+            }
+            if (total > 0) message.append("\n").append(MessageFormat.format(RES.getString("ui.batch.tiles"), total));
+        }
+        message.append("\n\n").append(RES.getString("ui.batch.saving"));
+        if (regions) message.append("\n\n").append(RES.getString("ui.batch.regions"));
+        var start = new ButtonType(RES.getString("ui.batch.run"), ButtonBar.ButtonData.OK_DONE);
+        var alert = new Alert(Alert.AlertType.CONFIRMATION, message.toString(), ButtonType.CANCEL, start);
+        alert.initOwner(runButton.getScene().getWindow());
+        alert.setTitle(RES.getString("title"));
+        alert.setHeaderText(MessageFormat.format(RES.getString("ui.batch.title"), batch.size()));
+        alert.setResizable(true);
+        alert.getDialogPane().setPrefWidth(500);
+        return alert.showAndWait().orElse(ButtonType.CANCEL) == start;
+    }
+
     /**
      * Build the work list from the selected scope radio. Shows an error dialog
      * and returns {@code null} on a misconfigured scope (no image / no project)
      * so the caller can bail without running.
      */
-    private List<BatchEntry> resolveScope() {
+    private List<InferenceTarget> resolveScope(String model) {
         if (scopeCurrent.isSelected()) {
             var imageData = qupath.getViewer().getImageData();
             if (imageData == null) {
                 Dialogs.showErrorMessage(RES.getString("title"), RES.getString("error.no-image"));
                 return null;
             }
-            return List.of(BatchEntry.forActiveViewer(imageData));
+            var runs = InferenceTarget.previousRuns(imageData, model);
+            if (runs.isEmpty()) return List.of(InferenceTarget.current(qupath, imageData, List.of()));
+            var choices = new LinkedHashMap<String, List<PathObject>>();
+            String keep = RES.getString("ui.repeat.keep");
+            choices.put(keep, List.of());
+            runs.forEach((run, objects) -> choices.put(MessageFormat.format(
+                    RES.getString("ui.repeat.replace"), run, objects.size()), objects));
+            var dialog = new ChoiceDialog<>(keep, choices.keySet());
+            dialog.initOwner(runButton.getScene().getWindow());
+            dialog.setTitle(RES.getString("title"));
+            dialog.setHeaderText(MessageFormat.format(RES.getString("ui.repeat.title"), model));
+            dialog.setContentText(RES.getString("ui.repeat.results"));
+            dialog.setResizable(true);
+            var selection = dialog.showAndWait();
+            if (selection.isEmpty()) return null;
+            return List.of(InferenceTarget.current(qupath, imageData, choices.get(selection.get())));
         }
         var project = qupath.getProject();
         if (project == null || project.getImageList().isEmpty()) {
             Dialogs.showErrorMessage(RES.getString("title"), RES.getString("error.no-project"));
             return null;
         }
-        var entries = new ArrayList<BatchEntry>(project.getImageList().size());
+        var entries = new ArrayList<InferenceTarget>(project.getImageList().size());
         for (var entry : project.getImageList()) {
-            entries.add(BatchEntry.forProject(entry));
+            entries.add(InferenceTarget.forProject(qupath, project, entry));
         }
         return entries;
     }
 
-    private Task<Integer> inferenceTask(List<BatchEntry> entries, String runLabel, TIAToolbox runner) {
+    private final class InferenceTask extends Task<Void> {
+        private final List<InferenceTarget> entries;
+        private final String runLabel;
+        private final TIAToolbox runner;
+        private final InferenceSummary summary = new InferenceSummary();
+        private volatile boolean stopping;
+        private volatile String prefix = "";
+        private final ProgressListener listener = new ProgressListener() {
+            private volatile String phase = "";
 
-        var listener = new FxProgressListener();
-        return new Task<>() {
-            @Override
-            protected Integer call() {
-                Platform.runLater(() -> statusLabel.textProperty().bind(messageProperty()));
-
-                // Each image prefixes the per-Python listener messages with
-                // its [N/M] label, so heartbeat updates stay readable.
-                final String[] prefix = {""};
-                listener.bindStatus(s -> updateMessage(prefix[0] + s));
-                listener.bindHeartbeat(sec -> updateMessage(
-                        prefix[0] + String.format(RES.getString("ui.status.heartbeat"), sec)));
-
-                int totalAdded = 0;
-                int failed = 0;
-                String lastFailure = null;
-                updateProgress(0, entries.size());
-                for (int i = 0; i < entries.size(); i++) {
-                    if (isCancelled()) break;
-                    var entry = entries.get(i);
-                    prefix[0] = entries.size() == 1
-                            ? ""
-                            : String.format("[%d/%d] %s — ", i + 1, entries.size(), entry.name());
-                    updateMessage(prefix[0] + MessageFormat.format(
-                            RES.getString("ui.status.running"), runLabel));
-                    try {
-                        var imageData = entry.load();
-                        totalAdded += runner.run(imageData, listener);
-                        entry.save(imageData);
-                    } catch (Exception e) {
-                        logger.warn("Inference failed on {}", entry.name(), e);
-                        failed++;
-                        lastFailure = e.getMessage();
-                    }
-                    updateProgress(i + 1, entries.size());
-                }
-                if (failed > 0) {
-                    updateMessage(String.format(
-                            "Completed with %d failure(s). Last error: %s",
-                            failed,
-                            lastFailure == null || lastFailure.isBlank() ? "unknown" : lastFailure));
-                }
-                return totalAdded;
+            @Override public void onStatus(String message) {
+                phase = message;
+                if (!stopping) updateMessage(prefix + message);
             }
-
-            @Override
-            protected void succeeded() {
-                resetButtons();
-                statusLabel.textProperty().unbind();
-                var finalMessage = getMessage();
-                if (finalMessage != null && finalMessage.startsWith("Completed with ")) {
-                    statusLabel.setText(finalMessage + " (+" + getValue() + " objects)");
-                } else {
-                    statusLabel.setText(RES.getString("ui.status.done") + " (+" + getValue() + " objects)");
-                }
-                progressBar.setProgress(1.0);
-                showResultsLink(runner.resultsDir());
+            @Override public void onHeartbeat(int seconds) {
+                if (!stopping) updateMessage(prefix + String.format(RES.getString("ui.status.phase"), phase, seconds));
             }
-
-            @Override
-            protected void failed() {
-                resetButtons();
-                statusLabel.textProperty().unbind();
-                var ex = getException();
-                logger.error("Inference failed", ex);
-                statusLabel.setText(String.format(RES.getString("ui.status.error"),
-                        ex == null ? "unknown" : ex.getMessage()));
-                progressBar.setProgress(0.0);
-                Dialogs.showErrorMessage(RES.getString("title"), ex);
-            }
-
-            @Override
-            protected void cancelled() {
-                resetButtons();
-                statusLabel.textProperty().unbind();
-                statusLabel.setText("Cancelled.");
-                progressBar.setProgress(0.0);
-            }
+            @Override public boolean isCancelled() { return stopping; }
         };
+
+        InferenceTask(List<InferenceTarget> entries, String runLabel, TIAToolbox runner) {
+            this.entries = entries;
+            this.runLabel = runLabel;
+            this.runner = runner;
+        }
+
+        void stop() {
+            // Let the active Python call finish, then discard its uncommitted predictions.
+            stopping = true;
+            updateMessage(RES.getString("ui.status.cancelling"));
+        }
+
+        @Override
+        protected Void call() {
+            updateProgress(entries.size() == 1 ? -1 : 0, entries.size());
+            for (int i = 0; i < entries.size() && !stopping; i++) {
+                var entry = entries.get(i);
+                prefix = entries.size() == 1 ? ""
+                        : String.format("[%d/%d] %s — ", i + 1, entries.size(), entry.name());
+                listener.onStatus(String.format(RES.getString("ui.status.running"), runLabel));
+                try {
+                    summary.include(entry.run(runner, listener));
+                } catch (CancellationException e) {
+                    stopping = true;
+                } catch (Exception e) {
+                    logger.warn("Inference failed on {}", entry.name(), e);
+                    summary.failed(entry.name(), e);
+                }
+                updateProgress(i + 1, entries.size());
+            }
+            if (stopping) cancel(false);
+            return null;
+        }
+
+        @Override
+        protected void succeeded() {
+            resetButtons();
+            statusLabel.setText(summary.describe());
+            progressBar.setProgress(1.0);
+            showResultsLink(runner.resultsDir());
+        }
+
+        @Override
+        protected void failed() {
+            resetButtons();
+            var ex = getException();
+            logger.error("Inference failed", ex);
+            statusLabel.setText(String.format(RES.getString("ui.status.error"),
+                    ex == null ? "unknown" : ex.getMessage()));
+            progressBar.setProgress(0.0);
+            Dialogs.showErrorMessage(RES.getString("title"), ex);
+        }
+
+        @Override
+        protected void cancelled() {
+            resetButtons();
+            statusLabel.setText(RES.getString("ui.status.cancelled") + " " + summary.describe());
+            progressBar.setProgress(0.0);
+            showResultsLink(runner.resultsDir());
+        }
     }
 
     private void resetButtons() {
-        currentTask.set(null);
+        currentTask = null;
+        progressBar.progressProperty().unbind();
+        statusLabel.textProperty().unbind();
         cancelButton.setDisable(true);
         refreshRuntimeBanner();
     }
@@ -547,8 +609,7 @@ public class TIAController {
         if (text.isBlank()) {
             return null;
         }
-        var path = Path.of(text);
-        return Files.isDirectory(path) ? path.resolve("training_artifact.json") : path;
+        return TrainedModelInfo.configPath(Path.of(text));
     }
 
     private String selectedArtifactLabel() {
@@ -587,71 +648,14 @@ public class TIAController {
         }
 
         try {
-            var root = JsonParser.parseString(Files.readString(path)).getAsJsonObject();
-            var model = object(root, "model");
-            var metadata = object(root, "metadata");
-            var training = object(root, "training");
-            var classDict = object(root, "class_dict");
-
-            var description = string(model, "description", "Training artifact");
-            var task = string(root, "task_type", "unknown");
-            var classes = classDict == null ? "" : sortedClassLabels(classDict);
-            var patchSize = string(metadata, "patch_size", "?");
-            var stride = string(metadata, "stride", "?");
-            var mpp = string(metadata, "mpp", "?");
-            var bestEpoch = string(training, "best_epoch", "?");
-            var bestValue = string(training, "best_monitor_value", "?");
-
-            return MessageFormat.format(
-                    RES.getString("ui.artifact.description"),
-                    description,
-                    task,
-                    classes,
-                    patchSize,
-                    stride,
-                    mpp,
-                    bestEpoch,
-                    bestValue);
+            var info = TrainedModelInfo.read(path);
+            return MessageFormat.format(RES.getString("ui.artifact.description"),
+                    info.architecture(), RES.getString(info.taskKey()), info.classes(),
+                    info.patch(), info.stride(), info.resolution());
         } catch (Exception e) {
             logger.debug("Could not read training artifact {}", text, e);
             return MessageFormat.format(RES.getString("ui.artifact.description.invalid"), text);
         }
-    }
-
-    private static JsonObject object(JsonObject root, String key) {
-        if (root == null) return null;
-        var value = root.get(key);
-        return value != null && value.isJsonObject() ? value.getAsJsonObject() : null;
-    }
-
-    private static String string(JsonObject root, String key, String fallback) {
-        if (root == null) return fallback;
-        var value = root.get(key);
-        if (value == null || value.isJsonNull()) return fallback;
-        if (value.isJsonPrimitive()) return value.getAsJsonPrimitive().getAsString();
-        return fallback;
-    }
-
-    private static String sortedClassLabels(JsonObject classDict) {
-        return classDict.entrySet().stream()
-                .sorted((a, b) -> Integer.compare(parseInt(a.getKey()), parseInt(b.getKey())))
-                .map(entry -> valueString(entry.getValue()))
-                .reduce((a, b) -> a + ", " + b)
-                .orElse("");
-    }
-
-    private static int parseInt(String value) {
-        try {
-            return Integer.parseInt(value);
-        } catch (NumberFormatException e) {
-            return Integer.MAX_VALUE;
-        }
-    }
-
-    private static String valueString(JsonElement element) {
-        if (element == null || element.isJsonNull()) return "";
-        if (element.isJsonPrimitive()) return element.getAsJsonPrimitive().getAsString();
-        return element.toString();
     }
 
     /** Open the most recent run's results folder in the system file browser. */
@@ -677,65 +681,9 @@ public class TIAController {
         }
         resultsLink.setVisited(false);
         resultsLink.setVisible(show);
-        resultsLink.setManaged(show);
     }
 
     private void hideResultsLink() {
         resultsLink.setVisible(false);
-        resultsLink.setManaged(false);
-    }
-
-    /**
-     * One unit of batch work: a way to load an {@link ImageData}, run on it,
-     * and (for project entries) save the modified hierarchy back. The active
-     * viewer's image needs no save — its hierarchy is already live.
-     */
-    private interface BatchEntry {
-        String name();
-        ImageData<BufferedImage> load() throws Exception;
-        void save(ImageData<BufferedImage> data) throws Exception;
-
-        static BatchEntry forActiveViewer(ImageData<BufferedImage> imageData) {
-            var name = imageData.getServer().getMetadata().getName();
-            return new BatchEntry() {
-                @Override public String name() { return name; }
-                @Override public ImageData<BufferedImage> load() { return imageData; }
-                @Override public void save(ImageData<BufferedImage> data) { /* live in viewer */ }
-            };
-        }
-
-        static BatchEntry forProject(ProjectImageEntry<BufferedImage> entry) {
-            return new BatchEntry() {
-                @Override public String name() { return entry.getImageName(); }
-                @Override public ImageData<BufferedImage> load() throws Exception {
-                    return entry.readImageData();
-                }
-                @Override public void save(ImageData<BufferedImage> data) throws Exception {
-                    entry.saveImageData(data);
-                }
-            };
-        }
-    }
-
-    /**
-     * Bridges Py4J-thread callbacks into a JavaFX-safe property channel.
-     * Listener methods are invoked from a Python-side thread; we forward to
-     * lambdas the surrounding {@link Task} can use with {@code updateMessage}.
-     */
-    private static final class FxProgressListener implements ProgressListener {
-        private final SimpleObjectProperty<java.util.function.Consumer<String>> statusSink =
-                new SimpleObjectProperty<>(s -> {});
-        private final SimpleObjectProperty<java.util.function.Consumer<Integer>> heartbeatSink =
-                new SimpleObjectProperty<>(s -> {});
-
-        void bindStatus(java.util.function.Consumer<String> sink) { statusSink.set(sink); }
-        void bindHeartbeat(java.util.function.Consumer<Integer> sink) { heartbeatSink.set(sink); }
-
-        @Override public void onStatus(String message) {
-            try { statusSink.get().accept(message); } catch (Exception ignored) {}
-        }
-        @Override public void onHeartbeat(int elapsedSeconds) {
-            try { heartbeatSink.get().accept(elapsedSeconds); } catch (Exception ignored) {}
-        }
     }
 }

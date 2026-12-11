@@ -13,6 +13,7 @@ import logging
 import threading
 import time
 import traceback
+from concurrent.futures import CancelledError
 from typing import Any
 
 from . import runners
@@ -38,23 +39,30 @@ class TIATask:
         """Run one engine on one WSI. Returns a JSON response string.
 
         ``listener`` is a Java object implementing
-        ``qupath.ext.tiatoolbox.core.ProgressListener``. We call ``onStatus``
-        once at start and once at end, and ``onHeartbeat`` periodically while
-        the engine is running.
+        ``qupath.ext.tiatoolbox.core.ProgressListener``. Check for cancellation
+        at phase changes and during export, with heartbeats between updates.
         """
         try:
             req = json.loads(request_json)
         except json.JSONDecodeError as exc:
             return _err(f"invalid request JSON: {exc}")
 
-        engine = req.get("engine")
-        model = req.get("model")
+        engine = req.get("engine") or ""
+        model = req.get("model") or ""
+        artifact_path = req.get("artifact_path")
         wsi_path = req.get("wsi_path")
         save_dir = req.get("save_dir")
-        if not all([engine, model, wsi_path, save_dir]):
-            return _err("request missing required field (engine/model/wsi_path/save_dir)")
+        if not wsi_path or not save_dir or not (artifact_path or (engine and model)):
+            return _err(
+                "request missing required field (wsi_path, save_dir and either "
+                "artifact_path or engine/model)"
+            )
 
-        _safe_call(listener, "onStatus", f"Loading {engine}/{model}…")
+        def report(message: str) -> None:
+            cancelled = getattr(listener, "isCancelled", None)
+            if cancelled is not None and cancelled() is True:
+                raise CancelledError("Inference cancelled.")
+            _safe_call(listener, "onStatus", message)
 
         stop_heartbeat = threading.Event()
         heartbeat = threading.Thread(
@@ -65,6 +73,7 @@ class TIATask:
         heartbeat.start()
 
         try:
+            report(f"Loading {artifact_path or model}…")
             result = runners.run_engine(
                 engine=engine,
                 model=model,
@@ -74,17 +83,21 @@ class TIATask:
                 batch_size=int(req.get("batch_size", 8)),
                 num_workers=int(req.get("num_workers", 4)),
                 classes=req.get("classes"),
-                artifact_path=req.get("artifact_path"),
+                artifact_path=artifact_path,
                 auto_get_mask=bool(req.get("auto_get_mask", True)),
                 visible_bounds=req.get("visible_bounds"),
+                on_status=report,
             )
+            report("Ready for import.")
+        except CancelledError as exc:
+            logger.info("%s", exc)
+            return _err(f"{type(exc).__name__}: {exc}")
         except Exception as exc:  # noqa: BLE001 — cross-process boundary
             logger.exception("Inference failed")
             return _err(f"{type(exc).__name__}: {exc}", trace=traceback.format_exc())
         finally:
             stop_heartbeat.set()
 
-        _safe_call(listener, "onStatus", "Done.")
         return json.dumps({"status": "ok", **result})
 
     def runTraining(self, request_json: str, listener: Any) -> str:  # noqa: N802
@@ -103,6 +116,11 @@ class TIATask:
         )
         heartbeat.start()
         try:
+            # A stop can arrive over a second Py4J connection before this call
+            # starts. Ask the job owner after resetting the shared event.
+            cancelled = getattr(listener, "isCancelled", None)
+            if cancelled is not None and cancelled() is True:
+                return _err("TrainingCancelled: Training cancelled.")
             from . import training
 
             result = training.run_training(
@@ -110,6 +128,9 @@ class TIATask:
                 listener=listener,
                 cancel_event=self._training_cancel,
             )
+        except CancelledError as exc:
+            logger.info("%s", exc)
+            return _err(f"{type(exc).__name__}: {exc}")
         except Exception as exc:  # noqa: BLE001 — cross-process boundary
             logger.exception("Training failed")
             return _err(f"{type(exc).__name__}: {exc}", trace=traceback.format_exc())

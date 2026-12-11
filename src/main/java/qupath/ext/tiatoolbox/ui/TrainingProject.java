@@ -1,0 +1,251 @@
+package qupath.ext.tiatoolbox.ui;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import qupath.ext.tiatoolbox.core.ImageServerCoordinates;
+import qupath.ext.tiatoolbox.core.ResultImporter;
+import qupath.ext.tiatoolbox.core.TrainingRequest;
+import qupath.lib.images.ImageData;
+import qupath.lib.io.PathIO;
+import qupath.lib.objects.PathObject;
+import qupath.lib.objects.classes.PathClassTools;
+import qupath.lib.projects.ProjectImageEntry;
+import qupath.lib.roi.interfaces.ROI;
+
+import java.awt.image.BufferedImage;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.text.MessageFormat;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.ResourceBundle;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.CancellationException;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+
+/** Read saved area annotations and prepare a reproducible training request off the FX thread. */
+final class TrainingProject {
+    private static final Logger logger = LoggerFactory.getLogger(TrainingProject.class);
+    private static final ResourceBundle RES = ResourceBundle.getBundle("qupath.ext.tiatoolbox.ui.strings");
+
+    private TrainingProject() {}
+
+    record Settings(String taskType, List<ProjectImageEntry<BufferedImage>> images,
+                    Map<String, Integer> mapping, TrainingRequest.ModelSpec model,
+                    TrainingRequest.Options options, Path directory, List<OpenImage> openImages) {}
+
+    record OpenImage(ProjectImageEntry<BufferedImage> entry, Map<Area, Integer> annotations) {}
+    record Area(String label, ROI roi) {}
+
+    // QuPath can mark an image changed just by updating its display name. Compare
+    // only training labels and shapes, retaining duplicates regardless of hierarchy order.
+    static Map<Area, Integer> annotationSnapshot(List<PathObject> objects) {
+        var counts = new HashMap<Area, Integer>();
+        for (var obj : objects) {
+            counts.merge(new Area(obj.getPathClass().toString(), obj.getROI()), 1, Integer::sum);
+        }
+        return counts;
+    }
+
+    record Counts(int annotations, int predictions, boolean ignored) {
+        int total(boolean includePredictions) {
+            return annotations + (includePredictions ? predictions : 0);
+        }
+    }
+
+    static Map<String, Counts> scan(List<ProjectImageEntry<BufferedImage>> entries,
+                                    BooleanSupplier cancelled) throws Exception {
+        var classes = new TreeMap<String, Counts>();
+        for (var entry : entries) {
+            if (cancelled.getAsBoolean()) throw new CancellationException();
+            countAreas(entry.readHierarchy().getAnnotationObjects(), classes);
+        }
+        return classes;
+    }
+
+    static void countAreas(Collection<PathObject> objects, Map<String, Counts> classes) {
+        for (var obj : objects) {
+            if (!classifiedArea(obj)) continue;
+            var pc = obj.getPathClass();
+            String name = pc.toString();
+            var count = classes.get(name);
+            if (count == null) count = new Counts(0, 0, PathClassTools.isIgnoredClass(pc));
+            boolean prediction = isPrediction(obj);
+            classes.put(name, new Counts(count.annotations + (prediction ? 0 : 1),
+                    count.predictions + (prediction ? 1 : 0), count.ignored));
+        }
+    }
+
+    private static boolean classifiedArea(PathObject obj) {
+        return obj.isAnnotation() && obj.hasROI() && obj.getROI().isArea() && !obj.getROI().isEmpty()
+                && obj.getPathClass() != null && obj.getPathClass().getName() != null;
+    }
+
+    private static boolean isPrediction(PathObject obj) {
+        return obj.hasMetadata() && obj.getMetadata().containsKey(ResultImporter.PREDICTION_KEY);
+    }
+
+    static List<PathObject> filteredAnnotations(Collection<PathObject> objects,
+                                                 Set<String> selected, boolean includePredictions) {
+        return objects.stream()
+                .filter(TrainingProject::classifiedArea)
+                .filter(obj -> includePredictions || !isPrediction(obj))
+                .filter(obj -> selected.contains(obj.getPathClass().toString()))
+                .toList();
+    }
+
+    static TrainingRequest export(Settings settings, Consumer<String> status) throws Exception {
+        var options = settings.options();
+        var selectedClasses = List.copyOf(settings.mapping().keySet());
+
+        var pendingSlides = new ArrayList<PendingSlide>();
+        var patchSizeIssues = new ArrayList<String>();
+        int index = 0;
+        for (var entry : settings.images()) {
+            status.accept(MessageFormat.format(RES.getString("training.status.reading"),
+                    ++index, settings.images().size()));
+            try (var imageData = entry.readImageData()) {
+                var objects = filteredAnnotations(imageData.getHierarchy().getAnnotationObjects(),
+                        settings.mapping().keySet(), options.include_predictions());
+                for (var open : settings.openImages()) {
+                    if (entry.equals(open.entry()) && !open.annotations().equals(annotationSnapshot(objects))) {
+                        throw new IllegalStateException(MessageFormat.format(
+                                RES.getString("training.error.unsaved"), entry.getImageName()));
+                    }
+                }
+                if (objects.isEmpty()) {
+                    continue;
+                }
+                var wsiPath = filePathOf(imageData);
+                if (wsiPath == null) {
+                    logger.warn("Skipping {} because it has no local file path", entry.getImageName());
+                    continue;
+                }
+                var issue = patchSizeIssue(entry.getImageName(), imageData, options.patch_size(), options.mpp());
+                if (issue != null) {
+                    patchSizeIssues.add(issue);
+                }
+                var origin = ImageServerCoordinates.displayOriginInFullSlideCoordinates(imageData.getServer());
+                pendingSlides.add(new PendingSlide(entry, wsiPath.toRealPath(), objects, origin.x(), origin.y()));
+            }
+        }
+
+        if (pendingSlides.size() < 2) {
+            throw new IllegalStateException(RES.getString("training.error.slides"));
+        }
+        if (!patchSizeIssues.isEmpty()) {
+            throw new IllegalStateException(patchSizeTooLargeMessage(options.patch_size(), options.mpp(), patchSizeIssues));
+        }
+
+        String key = options.split_metadata_key();
+        String groupKey = options.group_metadata_key();
+        var inputs = pendingSlides.stream()
+                .map(slide -> new TrainingPlan.SplitInput(slide.entry.getImageName(),
+                        key.isEmpty() ? null : slide.entry.getMetadata().get(key), slide.wsiPath,
+                        groupKey.isEmpty() ? null : slide.entry.getMetadata().get(groupKey)))
+                .toList();
+        var splits = TrainingPlan.split(inputs, key, groupKey, options.validation_fraction(), options.seed(),
+                "dice".equals(options.monitor()));
+
+        var runDir = settings.directory();
+        var annotationDir = Files.createDirectories(runDir.resolve("annotations"));
+        var slides = new ArrayList<TrainingRequest.Slide>();
+        for (int i = 0; i < pendingSlides.size(); i++) {
+            status.accept(MessageFormat.format(RES.getString("training.status.exporting"),
+                    i + 1, pendingSlides.size()));
+            var slide = pendingSlides.get(i);
+            var name = slide.entry.getImageName();
+            // Display names can be repeated or differ only by unsafe filename characters.
+            var geojson = annotationDir.resolve(i + "-" + safeName(name) + ".geojson");
+            PathIO.exportObjectsAsGeoJSON(
+                    geojson,
+                    slide.objects,
+                    PathIO.GeoJsonExportOptions.FEATURE_COLLECTION,
+                    PathIO.GeoJsonExportOptions.EXCLUDE_MEASUREMENTS);
+            slides.add(new TrainingRequest.Slide(
+                    name, slide.wsiPath.toAbsolutePath().toString(), geojson.toAbsolutePath().toString(),
+                    splits.get(i), slide.originX, slide.originY));
+        }
+        var request = new TrainingRequest(
+                settings.taskType(), slides, selectedClasses, settings.mapping(), settings.model(),
+                options, runDir.toAbsolutePath().toString());
+        Files.writeString(runDir.resolve("training_request.json"),
+                request.toJson(), StandardCharsets.UTF_8);
+        return request;
+    }
+
+    private static String patchSizeIssue(
+            String imageName,
+            ImageData<BufferedImage> imageData,
+            int patchSize,
+            double mpp) {
+        var server = imageData.getServer();
+        var calibration = server.getPixelCalibration();
+        if (calibration == null || !calibration.hasPixelSizeMicrons()) {
+            return null;
+        }
+        var pixelWidth = calibration.getPixelWidthMicrons();
+        var pixelHeight = calibration.getPixelHeightMicrons();
+        if (pixelWidth <= 0 || pixelHeight <= 0) {
+            return null;
+        }
+
+        var widthAtResolution = server.getWidth() * pixelWidth / mpp;
+        var heightAtResolution = server.getHeight() * pixelHeight / mpp;
+        if (patchSize <= widthAtResolution && patchSize <= heightAtResolution) {
+            return null;
+        }
+
+        return MessageFormat.format(
+                "{0}: requested {1}x{1} px at {2} MPP, image is {3}x{4} px at that resolution",
+                imageName,
+                patchSize,
+                mpp,
+                Math.max(0, (int)Math.floor(widthAtResolution)),
+                Math.max(0, (int)Math.floor(heightAtResolution)));
+    }
+
+    private static String patchSizeTooLargeMessage(int patchSize, double mpp, List<String> examples) {
+        var sb = new StringBuilder(MessageFormat.format(
+                RES.getString("training.error.patch-size-too-large"),
+                patchSize,
+                mpp));
+        var limit = Math.min(examples.size(), 5);
+        for (int i = 0; i < limit; i++) {
+            sb.append('\n').append("- ").append(examples.get(i));
+        }
+        if (examples.size() > limit) {
+            sb.append('\n')
+                    .append("- ... and ")
+                    .append(examples.size() - limit)
+                    .append(" more");
+        }
+        return sb.toString();
+    }
+
+    private static Path filePathOf(ImageData<BufferedImage> imageData) {
+        URI uri = imageData.getServer().getURIs().stream().findFirst().orElse(null);
+        if (uri == null) return null;
+        try { return Path.of(uri); } catch (Exception e) { return null; }
+    }
+
+    private static String safeName(String name) {
+        return name.replaceAll("[^A-Za-z0-9._-]+", "_");
+    }
+
+    private record PendingSlide(
+            ProjectImageEntry<BufferedImage> entry,
+            Path wsiPath,
+            List<PathObject> objects,
+            double originX,
+            double originY
+    ) {}
+
+}

@@ -15,7 +15,6 @@ import javafx.stage.DirectoryChooser;
 import javafx.stage.Stage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import qupath.ext.tiatoolbox.TIAToolbox;
 import qupath.ext.tiatoolbox.install.RuntimeInstallOptions;
 import qupath.ext.tiatoolbox.install.RuntimeInstaller;
 import qupath.ext.tiatoolbox.install.RuntimePaths;
@@ -24,7 +23,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.text.MessageFormat;
 import java.util.ResourceBundle;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Backs {@code runtime_install.fxml}. Runs {@link RuntimeInstaller} on a
@@ -50,20 +48,16 @@ public class RuntimeInstallController {
     @FXML private Button installButton;
     @FXML private Button closeButton;
 
-    private final AtomicReference<Task<Path>> currentTask = new AtomicReference<>();
-    private final AtomicReference<RuntimeInstaller> currentInstaller = new AtomicReference<>();
+    private RuntimeInstaller currentInstaller;
 
     @FXML
     private void initialize() {
         pathLabel.setText(RuntimePaths.runtimeRoot().toString());
-        localCloneField.disableProperty().bind(localCloneCheckBox.selectedProperty().not());
-        browseLocalCloneButton.disableProperty().bind(localCloneCheckBox.selectedProperty().not());
-        editableCheckBox.disableProperty().bind(localCloneCheckBox.selectedProperty().not());
-        localCloneCheckBox.selectedProperty().addListener((obs, old, selected) -> {
-            if (selected && localCloneField.getText().isBlank()) {
-                localCloneField.setText(RES.getString("runtime.install.local-clone.default"));
-            }
-        });
+        localCloneCheckBox.disableProperty().bind(installButton.disableProperty());
+        var disableSource = localCloneCheckBox.selectedProperty().not().or(installButton.disableProperty());
+        localCloneField.disableProperty().bind(disableSource);
+        browseLocalCloneButton.disableProperty().bind(disableSource);
+        editableCheckBox.disableProperty().bind(disableSource);
 
         // If a previous install left a working venv, surface that immediately.
         var python = RuntimePaths.installedPython();
@@ -71,12 +65,17 @@ public class RuntimeInstallController {
             setInfoStatusStyle();
             statusLabel.setText(MessageFormat.format(
                     RES.getString("runtime.install.status.already"), python));
+        } else if (Files.exists(RuntimePaths.venvPython())) {
+            statusLabel.setText(RES.getString("runtime.install.status.outdated"));
+        }
+        if (Files.exists(RuntimePaths.venvPython())) {
             installButton.setText(RES.getString("runtime.install.button.reinstall"));
         }
     }
 
     @FXML
     private void onInstall() {
+        if (currentInstaller != null) return;
         RuntimeInstallOptions options;
         try {
             options = installOptions();
@@ -98,8 +97,8 @@ public class RuntimeInstallController {
         // Keep Close as 'Cancel' while running so the user can abort.
         closeButton.setText(RES.getString("runtime.install.button.cancel"));
 
-        var task = installTask(options);
-        currentTask.set(task);
+        currentInstaller = new RuntimeInstaller(line -> Platform.runLater(() -> logArea.appendText(line + "\n")));
+        var task = installTask(currentInstaller, options);
         var th = new Thread(task, "tiatoolbox-runtime-install");
         th.setDaemon(true);
         th.start();
@@ -121,34 +120,32 @@ public class RuntimeInstallController {
 
     @FXML
     private void onClose() {
-        var task = currentTask.get();
-        if (task != null && task.isRunning()) {
-            var installer = currentInstaller.get();
-            if (installer != null) {
-                installer.cancel();
-            }
-            task.cancel(true);
+        if (currentInstaller != null) {
+            // Keep the form busy until installation has actually stopped and released its lock.
+            closeButton.setDisable(true);
+            currentInstaller.cancel();
             return;
         }
         var stage = (Stage) closeButton.getScene().getWindow();
         stage.close();
     }
 
-    private Task<Path> installTask(RuntimeInstallOptions options) {
+    private void finishInstall() {
+        currentInstaller = null;
+        installButton.setDisable(false);
+        closeButton.setDisable(false);
+        closeButton.setText(RES.getString("runtime.install.button.close"));
+    }
+
+    private Task<Path> installTask(RuntimeInstaller installer, RuntimeInstallOptions options) {
         return new Task<>() {
             @Override
             protected Path call() throws Exception {
-                java.util.function.Consumer<String> sink = line -> Platform.runLater(() -> {
-                    logArea.appendText(line);
-                    logArea.appendText("\n");
-                });
-                var installer = new RuntimeInstaller(sink);
-                currentInstaller.set(installer);
                 try {
-                    TIAToolbox.closeBridge();
                     return installer.install(options);
-                } finally {
-                    currentInstaller.compareAndSet(installer, null);
+                } catch (InterruptedException e) {
+                    cancel(false);
+                    return null;
                 }
             }
 
@@ -159,11 +156,8 @@ public class RuntimeInstallController {
                 setInfoStatusStyle();
                 statusLabel.setText(MessageFormat.format(
                         RES.getString("runtime.install.status.done"), getValue()));
-                installButton.setDisable(false);
+                finishInstall();
                 installButton.setText(RES.getString("runtime.install.button.reinstall"));
-                closeButton.setText(RES.getString("runtime.install.button.close"));
-                currentTask.set(null);
-                currentInstaller.set(null);
             }
 
             @Override
@@ -176,10 +170,7 @@ public class RuntimeInstallController {
                 statusLabel.setText(String.format(
                         RES.getString("runtime.install.status.failed"),
                         ex == null ? "unknown" : ex.getMessage()));
-                installButton.setDisable(false);
-                closeButton.setText(RES.getString("runtime.install.button.close"));
-                currentTask.set(null);
-                currentInstaller.set(null);
+                finishInstall();
                 if (ex != null) {
                     logArea.appendText("\n" + ex + "\n");
                 }
@@ -191,10 +182,7 @@ public class RuntimeInstallController {
                 statusLabel.textProperty().unbind();
                 clearStatusStyle();
                 statusLabel.setText(RES.getString("runtime.install.status.cancelled"));
-                installButton.setDisable(false);
-                closeButton.setText(RES.getString("runtime.install.button.close"));
-                currentTask.set(null);
-                currentInstaller.set(null);
+                finishInstall();
             }
         };
     }

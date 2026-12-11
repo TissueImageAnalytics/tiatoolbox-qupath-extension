@@ -28,7 +28,7 @@ public final class PythonLauncher {
     public record Started(Process process, int port) {}
 
     /**
-     * Start {@code <pythonExe> -I -m qupath_tiatoolbox --python-port 0} and parse
+     * Start {@code <pythonExe> -I -X utf8 -m qupath_tiatoolbox --python-port 0} and parse
      * the bound port from stdout. The returned {@link Process} owns both stdout
      * and stderr drains — caller must ultimately {@code destroy()} it.
      */
@@ -36,15 +36,31 @@ public final class PythonLauncher {
         if (!Files.isExecutable(pythonExe)) {
             throw new IOException("Python executable not found or not executable: " + pythonExe);
         }
-        var cmd = List.of(pythonExe.toString(), "-I", "-m", "qupath_tiatoolbox", "--python-port", "0");
+        // Isolated mode ignores PYTHONUTF8. QuPath writes UTF-8 GeoJSON on every platform.
+        var cmd = List.of(pythonExe.toString(), "-I", "-X", "utf8",
+                "-m", "qupath_tiatoolbox", "--python-port", "0");
         logger.info("Starting Python sidecar: {}", cmd);
 
         var pb = new ProcessBuilder(cmd).redirectErrorStream(false);
         pb.environment().remove("PYTHONHOME");
         pb.environment().remove("PYTHONPATH");
         pb.environment().put("PYTHONNOUSERSITE", "1");
-        var proc = pb.start();
+        return awaitReady(pb.start());
+    }
 
+    static Started awaitReady(Process proc) throws IOException, InterruptedException {
+        // BridgeManager only owns the process once this method returns successfully.
+        try {
+            return readReadyPort(proc);
+        } catch (IOException | InterruptedException | RuntimeException e) {
+            // On Windows the virtual environment launcher can have a child interpreter.
+            proc.descendants().forEach(ProcessHandle::destroyForcibly);
+            proc.destroyForcibly();
+            throw e;
+        }
+    }
+
+    private static Started readReadyPort(Process proc) throws IOException, InterruptedException {
         var portRef = new AtomicReference<Integer>();
         var stdoutDrain = new Thread(() -> drainStdout(proc, portRef), "tiatoolbox-py-stdout");
         var stderrDrain = new Thread(() -> drainStderr(proc), "tiatoolbox-py-stderr");
@@ -65,7 +81,6 @@ public final class PythonLauncher {
             }
             Thread.sleep(100);
         }
-        proc.destroy();
         throw new IOException("Python sidecar did not become ready within " + READY_TIMEOUT);
     }
 

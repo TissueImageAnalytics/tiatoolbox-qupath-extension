@@ -13,10 +13,10 @@ from __future__ import annotations
 import json
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
 
@@ -34,7 +34,7 @@ _ENGINES: dict[str, _EngineSpec] = {
         "tiatoolbox.models.engine.patch_predictor", "PatchPredictor"
     ),
     "semantic_segmentor": _EngineSpec(
-        "tiatoolbox.models.engine.semantic_segmentor", "SemanticSegmentor"
+        "qupath_tiatoolbox.semantic", "QuPathSemanticSegmentor"
     ),
     "multi_task_segmentor": _EngineSpec(
         "tiatoolbox.models.engine.multi_task_segmentor", "MultiTaskSegmentor"
@@ -45,13 +45,6 @@ _ENGINES: dict[str, _EngineSpec] = {
 }
 
 
-# Engines whose GeoJSON output already uses class names sourced from the
-# model's class_dict (so the index→label relabel pass should be skipped).
-_ENGINES_WITH_NATIVE_CLASS_NAMES = frozenset({"nucleus_detector"})
-
-_SEMANTIC_MIN_OBJECT_AREA = 5 * 5
-_SEMANTIC_COMPONENT_AREA_THRESHOLD = 36
-_SEMANTIC_MORPH_KERNEL_DIAMETER = 5
 _VISIBLE_BOUNDS_MASK_BASELINE_BIN = 64
 _VISIBLE_BOUNDS_MASK_MAX_DIMENSION = 8192
 
@@ -68,8 +61,8 @@ def _load(engine_name: str):
 
 def run_engine(
     *,
-    engine: str,
-    model: str,
+    engine: str = "",
+    model: str = "",
     wsi_path: str,
     save_dir: str,
     device: str = "cpu",
@@ -79,42 +72,64 @@ def run_engine(
     artifact_path: str | None = None,
     auto_get_mask: bool = True,
     visible_bounds: Any | None = None,
+    on_status: Callable[[str], None] = logger.info,
 ) -> dict[str, Any]:
     """Run one tiatoolbox engine on one WSI and return GeoJSON output paths.
+
+    Supply a catalog engine and model, or an exported training directory or
+    model_config.yaml via ``artifact_path``. The export determines its engine.
 
     Returns
     -------
     dict with keys:
         ``geojson``: list[str] of output GeoJSON paths (one per input WSI).
+        ``geometry``: semantic feature counts before QuPath import.
     """
     wsi = Path(wsi_path)
     if not wsi.exists():
         raise FileNotFoundError(f"WSI not found: {wsi_path}")
 
     out_dir = Path(save_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    # TIAToolbox removes the entire directory recursively with overwrite=True.
+    # Let it create a fresh directory. Also accept an existing empty one.
+    if out_dir.exists():
+        try:
+            out_dir.rmdir()
+        except OSError as exc:
+            raise ValueError(f"Choose a new or empty output directory: {out_dir}") from exc
 
+    engine_model: Any = model
+    ioconfig = None
     if artifact_path:
-        return _run_artifact_engine(
-            artifact_path=artifact_path,
-            wsi=wsi,
-            out_dir=out_dir,
-            device=device,
-            batch_size=batch_size,
-            num_workers=num_workers,
-            auto_get_mask=auto_get_mask,
-            visible_bounds=visible_bounds,
-        )
+        engine, engine_model, ioconfig = _load_training_export(Path(artifact_path))
+        # load_trained_model restores the training class IDs and preprocessing.
+        # Never remap these outputs with labels from the GUI's model picker.
+        classes = None
+        if (
+            engine == "semantic_segmentor"
+            and ioconfig.ignore_index is None
+            and engine_model.class_dict
+            and (auto_get_mask or visible_bounds is not None)
+        ):
+            # A masked-out pixel has no probabilities. Plain argmax would turn
+            # it into foreground class 0. Use an extra ID only during export.
+            masked_id = max(map(int, engine_model.class_dict)) + 1
+            engine_model.postproc_func = partial(
+                _exclude_masked_pixels,
+                postproc=engine_model.postproc_func,
+                masked_id=masked_id,
+            )
+            ioconfig = replace(ioconfig, ignore_index=masked_id)
 
     EngineCls = _load(engine)
 
     logger.info(
         "Running %s with model=%s on %s (device=%s, batch_size=%d)",
-        EngineCls.__name__, model, wsi.name, device, batch_size,
+        EngineCls.__name__, artifact_path or model, wsi.name, device, batch_size,
     )
 
     eng = EngineCls(
-        model=model,
+        model=engine_model,
         batch_size=batch_size,
         num_workers=num_workers,
         device=device,
@@ -125,21 +140,31 @@ def run_engine(
         images=[str(wsi)],
         patch_mode=False,
         save_dir=str(out_dir),
-        overwrite=True,
+        overwrite=False,
         output_type="qupath",
         auto_get_mask=auto_get_mask,
     )
 
-    # NucleusDetector accepts a class_dict mapping numeric class IDs to
-    # human-readable labels; when provided, the GeoJSON it writes already
-    # uses those labels (so we skip the later relabel pass).
-    if engine == "nucleus_detector" and classes:
-        run_kwargs["class_dict"] = {i: name for i, name in enumerate(classes)}
-        # Auto-detect tissue so we don't waste compute on background, and
-        # keep memory in check on large slides. These mirror the defaults
-        # used in tiatoolbox's nucleus-detection example notebook.
-        run_kwargs.setdefault("auto_get_mask", True)
-        run_kwargs.setdefault("memory_threshold", 50)
+    if ioconfig is not None:
+        run_kwargs["ioconfig"] = ioconfig
+
+    if engine == "semantic_segmentor":
+        eng.on_status = on_status
+        if classes:
+            run_kwargs["class_dict"] = dict(enumerate(classes))
+    elif engine == "nucleus_detector" and classes:
+        run_kwargs["class_dict"] = dict(enumerate(classes))
+        run_kwargs["memory_threshold"] = 50
+    elif engine == "multi_task_segmentor" and classes:
+        # HoVerNet+ exports separate nuclei and epithelial layer files. The
+        # catalog's labels describe the nuclei only, even when IDs overlap.
+        named_tasks = getattr(eng.model, "class_dict", None) or {}
+        if "nuclei_segmentation" in named_tasks:
+            nuclei = named_tasks["nuclei_segmentation"] or {}
+            run_kwargs["class_dict"] = {
+                **named_tasks,
+                "nuclei_segmentation": {**nuclei, **dict(enumerate(classes))},
+            }
 
     _maybe_add_visible_bounds_mask(
         run_kwargs,
@@ -148,173 +173,73 @@ def run_engine(
         auto_get_mask=auto_get_mask,
     )
 
-    result = eng.run(**run_kwargs)
+    on_status(f"Running inference on {wsi.name}…")
+    try:
+        result = eng.run(**run_kwargs)
+    except ValueError as exc:
+        if auto_get_mask and "No patch coordinates remain after filtering" in str(exc):
+            raise ValueError(
+                "The automatic tissue mask left no patches to analyse. "
+                "Try again with automatic tissue masking turned off."
+            ) from exc
+        raise
 
     geojsons = _collect_geojson_paths(result, out_dir)
-    if engine == "semantic_segmentor":
-        for p in geojsons:
-            _sanitize_geojson_for_qupath(p)
     logger.info("Engine produced %d GeoJSON file(s): %s", len(geojsons), geojsons)
 
-    if classes and engine not in _ENGINES_WITH_NATIVE_CLASS_NAMES:
+    if classes and "class_dict" not in run_kwargs:
+        on_status("Applying class labels…")
         for p in geojsons:
             _relabel_geojson_in_place(p, classes)
 
-    return {"geojson": [str(p) for p in geojsons]}
+    response: dict[str, Any] = {"geojson": [str(p) for p in geojsons]}
+    if engine == "semantic_segmentor":
+        response["geometry"] = eng.geometry
+    return response
 
 
-def _run_artifact_engine(
-    *,
-    artifact_path: str,
-    wsi: Path,
-    out_dir: Path,
-    device: str,
-    batch_size: int,
-    num_workers: int,
-    auto_get_mask: bool,
-    visible_bounds: Any | None = None,
-) -> dict[str, Any]:
-    from .training import build_model
+def _load_training_export(path: Path) -> tuple[str, Any, Any]:
+    """Load a TIAToolbox training directory or its model_config.yaml."""
+    import yaml
 
-    from tiatoolbox.models.training import TrainingArtifactManifest
-
-    artifact_file = Path(artifact_path)
-    artifact = TrainingArtifactManifest.load(artifact_file)
-    engine_name = _artifact_engine_name(artifact)
-    model_info = dict(artifact.model.get("constructor") or {})
-    class_dict = artifact.class_dict or {}
-    num_classes = int(model_info.get("num_classes") or _num_classes_from_dict(class_dict))
-    model = build_model(
-        model_info,
-        num_classes=num_classes,
-        class_dict=class_dict,
+    from tiatoolbox.models.engine.io_config import (
+        IOPatchPredictorConfig,
+        IOSegmentorConfig,
     )
-    qupath_training = bool((artifact.metadata or {}).get("qupath_training", False))
-    if qupath_training:
-        model.preproc_func = _qupath_training_preproc
-        if engine_name == "SemanticSegmentor":
-            metadata = artifact.metadata or {}
-            min_confidence = float(metadata.get("semantic_min_confidence", 0.5))
-            model.postproc_func = partial(
-                _qupath_semantic_postproc,
-                min_confidence=min_confidence,
-                min_object_area=int(
-                    metadata.get("semantic_min_object_area", _SEMANTIC_MIN_OBJECT_AREA)
-                ),
-                component_area_threshold=int(
-                    metadata.get(
-                        "semantic_component_area_threshold",
-                        _SEMANTIC_COMPONENT_AREA_THRESHOLD,
-                    )
-                ),
-                kernel_diameter=int(
-                    metadata.get(
-                        "semantic_morph_kernel_diameter",
-                        _SEMANTIC_MORPH_KERNEL_DIAMETER,
-                    )
-                ),
-            )
-    artifact.load_weights(
-        model,
-        name="best",
-        manifest_path=artifact_file,
-        map_location="cpu",
-        strict=True,
+    from tiatoolbox.models.training import load_trained_model
+    from tiatoolbox.models.training.export import DEFAULT_CONFIG_FILENAME
+
+    from .compact_unet import CompactUNet
+
+    # TIAToolbox requires a class for architectures outside its own registry.
+    # Only allow our exact, bundled class. Never import a module named by YAML.
+    config_path = path / DEFAULT_CONFIG_FILENAME if path.is_dir() else path
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    compact_name = f"{CompactUNet.__module__}.{CompactUNet.__qualname__}"
+    architecture = CompactUNet if config["architecture"]["class"] == compact_name else None
+    model, ioconfig = load_trained_model(config_path, model=architecture)
+    if isinstance(model, CompactUNet):
+        if type(ioconfig) is not IOSegmentorConfig:
+            raise ValueError("CompactUNet requires a semantic segmentation IO configuration.")
+        expected = [size - 2 * model.inference_margin for size in ioconfig.patch_input_shape]
+        output = ioconfig.patch_output_shape
+        if min(expected) <= 0 or output is None or expected != list(output):
+            raise ValueError("CompactUNet inference_margin does not match patch_output_shape.")
+    if isinstance(ioconfig, IOPatchPredictorConfig):
+        return "patch_predictor", model, ioconfig
+    # IOInstanceSegmentorConfig is a subclass, but requires a different engine.
+    if type(ioconfig) is IOSegmentorConfig:
+        # Keep the trained model's own decision rule, including multiclass argmax.
+        return "semantic_segmentor", model, ioconfig
+    raise ValueError(
+        "Expected a trained patch classifier or semantic segmentor with an "
+        f"inference IO configuration in {path}, got {type(ioconfig).__name__}."
     )
 
-    setup = artifact.to_engine_setup(
-        engine_name,
-        manifest_path=artifact_file,
-        include_weights=False,
-    )
 
-    EngineCls = _artifact_engine_class(engine_name)
-    logger.info(
-        "Running %s artifact=%s on %s (device=%s, batch_size=%d)",
-        engine_name,
-        artifact_file,
-        wsi.name,
-        device,
-        batch_size,
-    )
-    eng = EngineCls(
-        model=model,
-        batch_size=batch_size,
-        num_workers=num_workers,
-        device=device,
-        verbose=False,
-    )
-
-    run_kwargs = dict(setup.run_kwargs)
-    run_kwargs["batch_size"] = batch_size
-    run_kwargs["num_workers"] = num_workers
-    run_kwargs["device"] = device
-    run_kwargs["auto_get_mask"] = auto_get_mask
-    _maybe_add_visible_bounds_mask(
-        run_kwargs,
-        wsi=wsi,
-        visible_bounds=visible_bounds,
-        auto_get_mask=auto_get_mask,
-    )
-    result = eng.run(
-        images=[str(wsi)],
-        patch_mode=False,
-        save_dir=str(out_dir),
-        overwrite=True,
-        output_type="qupath",
-        **run_kwargs,
-    )
-    geojsons = _collect_geojson_paths(result, out_dir)
-    if engine_name == "SemanticSegmentor":
-        for p in geojsons:
-            _sanitize_geojson_for_qupath(p)
-    class_labels = _artifact_classes(artifact) if engine_name == "PatchPredictor" else []
-    if class_labels:
-        for p in geojsons:
-            _relabel_geojson_in_place(p, class_labels)
-    return {"geojson": [str(p) for p in geojsons]}
-
-
-def _artifact_engine_name(artifact: Any) -> str:
-    engine_configs = artifact.engine_configs or {}
-    if len(engine_configs) == 1:
-        return str(next(iter(engine_configs)))
-    if artifact.task_type == "semantic_segmentation":
-        return "SemanticSegmentor"
-    return "PatchPredictor"
-
-
-def _artifact_engine_class(engine_name: str) -> Any:
-    if engine_name == "PatchPredictor":
-        from tiatoolbox.models.engine.patch_predictor import PatchPredictor
-
-        return PatchPredictor
-    if engine_name == "SemanticSegmentor":
-        from tiatoolbox.models.engine.semantic_segmentor import SemanticSegmentor
-
-        return SemanticSegmentor
-    raise ValueError(f"Unsupported training artifact engine: {engine_name}")
-
-
-def _num_classes_from_dict(class_dict: dict[Any, Any]) -> int:
-    if not class_dict:
-        return 1
-    return max(int(key) for key in class_dict) + 1
-
-
-def _artifact_classes(artifact: Any) -> list[str]:
-    class_dict = artifact.class_dict or {}
-    labels: list[str] = []
-    for key in sorted(class_dict, key=lambda item: int(item)):
-        labels.append(str(class_dict[key]))
-    return labels
-
-
-def _qupath_training_preproc(image: np.ndarray) -> np.ndarray:
-    image = np.asarray(image)
-    if np.issubdtype(image.dtype, np.integer):
-        return image.astype(np.float32) / 255.0
-    return image.astype(np.float32, copy=False)
+def _exclude_masked_pixels(image: Any, *, postproc: Any, masked_id: int) -> Any:
+    """Preserve the model's predictions wherever the engine evaluated a tile."""
+    return np.where(image.max(axis=-1) > 0, postproc(image), masked_id)
 
 
 def _maybe_add_visible_bounds_mask(
@@ -341,11 +266,11 @@ def _visible_bounds_mask(wsi: Path, visible_bounds: Any | None) -> np.ndarray | 
 
     from tiatoolbox.wsicore.wsireader import WSIReader
 
-    reader = WSIReader.open(wsi)
-    slide_w, slide_h = (
-        int(value)
-        for value in reader.slide_dimensions(resolution=1.0, units="baseline")
-    )
+    with WSIReader.open(wsi) as reader:
+        slide_w, slide_h = (
+            int(value)
+            for value in reader.slide_dimensions(resolution=1.0, units="baseline")
+        )
     if slide_w <= 0 or slide_h <= 0:
         return None
 
@@ -420,123 +345,6 @@ def _scale_bound_ceil(value: float, source_size: int, target_size: int) -> int:
     return min(target_size, max(0, scaled))
 
 
-def _qupath_semantic_postproc(
-    image: Any,
-    *,
-    min_confidence: float = 0.5,
-    min_object_area: int = _SEMANTIC_MIN_OBJECT_AREA,
-    component_area_threshold: int = _SEMANTIC_COMPONENT_AREA_THRESHOLD,
-    kernel_diameter: int = _SEMANTIC_MORPH_KERNEL_DIAMETER,
-) -> Any:
-    image = np.asarray(image)
-    if image.ndim == 2:
-        labels = image.astype(np.uint8, copy=False)
-        probabilities = None
-    elif image.ndim < 2:
-        return image.astype(np.uint8, copy=False)
-    elif image.shape[-1] == 1:
-        probabilities = image[..., 0]
-        labels = (probabilities >= min_confidence).astype(np.uint8)
-    else:
-        probabilities = image
-        labels = image.argmax(axis=-1).astype(np.uint8, copy=False)
-        labels[image.max(axis=-1) < min_confidence] = 0
-    return _clean_semantic_label_map(
-        labels,
-        probabilities=probabilities,
-        min_object_area=min_object_area,
-        component_area_threshold=component_area_threshold,
-        kernel_diameter=kernel_diameter,
-    )
-
-
-def _clean_semantic_label_map(
-    labels: np.ndarray,
-    *,
-    probabilities: np.ndarray | None = None,
-    min_object_area: int = _SEMANTIC_MIN_OBJECT_AREA,
-    component_area_threshold: int = _SEMANTIC_COMPONENT_AREA_THRESHOLD,
-    kernel_diameter: int = _SEMANTIC_MORPH_KERNEL_DIAMETER,
-) -> np.ndarray:
-    labels = np.asarray(labels)
-    if labels.size == 0:
-        return labels.astype(np.uint8, copy=False)
-
-    class_ids = [int(value) for value in np.unique(labels) if int(value) > 0]
-    if not class_ids:
-        return labels.astype(np.uint8, copy=False)
-
-    try:
-        import cv2
-    except ImportError as exc:  # pragma: no cover - tiatoolbox normally provides cv2
-        logger.warning("OpenCV unavailable; skipping semantic morphology: %s", exc)
-        return labels.astype(np.uint8, copy=False)
-
-    kernel = _semantic_morph_kernel(cv2, kernel_diameter)
-    cleaned = np.zeros(labels.shape, dtype=np.uint8)
-    cleaned_scores = np.full(labels.shape, -np.inf, dtype=np.float32)
-
-    for class_id in class_ids:
-        mask = (labels == class_id).astype(np.uint8)
-        mask = _remove_small_components(mask, max(0, int(min_object_area)), cv2)
-        if kernel is not None:
-            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-        mask = _remove_small_components(
-            mask,
-            max(0, int(component_area_threshold)),
-            cv2,
-        )
-        if not np.any(mask):
-            continue
-
-        score = _class_score_map(labels, probabilities, class_id)
-        update = (mask > 0) & (score > cleaned_scores)
-        cleaned[update] = class_id
-        cleaned_scores[update] = score[update]
-    return cleaned
-
-
-def _semantic_morph_kernel(cv2: Any, kernel_diameter: int) -> Any:
-    kernel_diameter = int(kernel_diameter)
-    if kernel_diameter <= 1:
-        return None
-    if kernel_diameter % 2 == 0:
-        kernel_diameter += 1
-    return cv2.getStructuringElement(
-        cv2.MORPH_ELLIPSE,
-        (kernel_diameter, kernel_diameter),
-    )
-
-
-def _remove_small_components(mask: np.ndarray, min_area: int, cv2: Any) -> np.ndarray:
-    if min_area <= 1 or not np.any(mask):
-        return mask.astype(np.uint8, copy=False)
-    num_labels, component_map, stats, _ = cv2.connectedComponentsWithStats(
-        mask.astype(np.uint8, copy=False),
-        connectivity=8,
-    )
-    if num_labels <= 1:
-        return mask.astype(np.uint8, copy=False)
-    keep = np.zeros(num_labels, dtype=bool)
-    keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= min_area
-    return keep[component_map].astype(np.uint8, copy=False)
-
-
-def _class_score_map(
-    labels: np.ndarray,
-    probabilities: np.ndarray | None,
-    class_id: int,
-) -> np.ndarray:
-    if probabilities is not None:
-        probabilities = np.asarray(probabilities)
-        if probabilities.ndim == 3 and class_id < probabilities.shape[-1]:
-            return probabilities[..., class_id].astype(np.float32, copy=False)
-        if probabilities.ndim == 2 and class_id == 1:
-            return probabilities.astype(np.float32, copy=False)
-    return (labels == class_id).astype(np.float32)
-
-
 def _relabel_geojson_in_place(path: Path, classes: Sequence[str]) -> None:
     """Replace numeric ``properties.classification.name`` values with the
     matching human-readable label from ``classes``.
@@ -547,7 +355,7 @@ def _relabel_geojson_in_place(path: Path, classes: Sequence[str]) -> None:
     in the viewer.
     """
     try:
-        with open(path, "r") as fh:
+        with path.open(encoding="utf-8") as fh:
             data = json.load(fh)
     except (OSError, json.JSONDecodeError) as exc:
         logger.warning("Could not re-label %s: %s", path, exc)
@@ -577,113 +385,9 @@ def _relabel_geojson_in_place(path: Path, classes: Sequence[str]) -> None:
             feat["name"] = name
 
     if relabeled:
-        with open(path, "w") as fh:
+        with path.open("w", encoding="utf-8") as fh:
             json.dump(data, fh)
         logger.info("Re-labelled %d/%d features in %s", relabeled, len(features), path)
-
-
-def _sanitize_geojson_for_qupath(path: Path, min_area: float = 4.0) -> None:
-    """Repair/drop polygon features that QuPath's GeoJSON reader rejects.
-
-    Semantic segmentation masks can contour into self-intersecting rings or
-    zero-area slivers. QuPath reduces geometry precision while importing and a
-    single bad feature can make ``PathIO.readObjects`` reject the whole file, so
-    repair valid polygonal parts and discard tiny fragments before Java sees it.
-    """
-    try:
-        from shapely.geometry import GeometryCollection, MultiPolygon, Polygon
-        from shapely.geometry import mapping, shape
-        try:
-            from shapely import make_valid
-        except ImportError:  # pragma: no cover - older Shapely fallback
-            try:
-                from shapely.validation import make_valid
-            except ImportError:  # pragma: no cover
-                make_valid = None
-    except ImportError as exc:
-        logger.warning("Could not sanitize %s; Shapely is unavailable: %s", path, exc)
-        return
-
-    try:
-        with open(path, "r") as fh:
-            data = json.load(fh)
-    except (OSError, json.JSONDecodeError) as exc:
-        logger.warning("Could not sanitize %s: %s", path, exc)
-        return
-
-    features = data.get("features") or []
-    sanitized: list[dict[str, Any]] = []
-    repaired = 0
-    dropped = 0
-    split = 0
-
-    for feat in features:
-        try:
-            geom = shape(feat.get("geometry"))
-            if geom.is_empty or geom.area < min_area:
-                dropped += 1
-                continue
-            if not geom.is_valid:
-                repaired += 1
-                geom = make_valid(geom) if make_valid is not None else geom.buffer(0)
-
-            parts = []
-            for poly in _polygon_parts(geom, Polygon, MultiPolygon, GeometryCollection):
-                if poly.is_empty or poly.area < min_area:
-                    continue
-                if not poly.is_valid:
-                    poly = poly.buffer(0)
-                if poly.is_empty or poly.area < min_area or not poly.is_valid:
-                    continue
-                parts.append(poly)
-
-            if not parts:
-                dropped += 1
-                continue
-            out_geom = parts[0] if len(parts) == 1 else MultiPolygon(parts)
-            if len(parts) > 1:
-                split += 1
-            out = dict(feat)
-            out["geometry"] = mapping(out_geom)
-            sanitized.append(out)
-        except (TypeError, ValueError, KeyError):
-            dropped += 1
-
-    if len(sanitized) == len(features) and repaired == 0 and dropped == 0 and split == 0:
-        return
-
-    data["features"] = sanitized
-    try:
-        with open(path, "w") as fh:
-            json.dump(data, fh, separators=(",", ":"))
-    except OSError as exc:
-        logger.warning("Could not write sanitized GeoJSON %s: %s", path, exc)
-        return
-
-    logger.info(
-        "Sanitized %s for QuPath: kept=%d/%d repaired=%d dropped=%d multipart=%d",
-        path,
-        len(sanitized),
-        len(features),
-        repaired,
-        dropped,
-        split,
-    )
-
-
-def _polygon_parts(geom: Any, polygon_type: Any, multipolygon_type: Any, collection_type: Any) -> list[Any]:
-    if geom.is_empty:
-        return []
-    if isinstance(geom, polygon_type):
-        return [geom]
-    if isinstance(geom, multipolygon_type):
-        return list(geom.geoms)
-    if isinstance(geom, collection_type):
-        parts: list[Any] = []
-        for child in geom.geoms:
-            parts.extend(_polygon_parts(child, polygon_type, multipolygon_type, collection_type))
-        return parts
-    return []
 
 
 def _class_index(value: Any) -> int | None:
@@ -722,27 +426,12 @@ def _flatten_paths(value: Any) -> Any:
 def _collect_geojson_paths(result: Any, out_dir: Path) -> list[Path]:
     """Normalise the engine's return value to a list of GeoJSON paths.
 
-    tiatoolbox writes ``.json`` (not ``.geojson``) when ``output_type='qupath'``
-    and silently appends a timestamp suffix to ``save_dir`` to avoid collisions
-    (so the actual output sits in a sibling directory). Values are sometimes
-    nested (e.g. ``MultiTaskSegmentor`` returns a list per WSI), so we walk the
-    structure and accept both ``.json`` and ``.geojson`` extensions.
+    Values can be nested (e.g. ``MultiTaskSegmentor`` returns a list per WSI).
+    Only search this slide's directory if no paths were returned.
     """
     paths = list(_flatten_paths(result))
     found = [p for p in paths if p.suffix in _GEOJSON_SUFFIXES and p.exists()]
     if found:
         return found
 
-    # Search the save_dir and any sibling directory whose name starts with it
-    # (tiatoolbox appends a timestamp to avoid clobbering existing dirs).
-    candidate_dirs = [out_dir]
-    parent = out_dir.parent
-    if parent.exists():
-        prefix = out_dir.name
-        candidate_dirs.extend(d for d in parent.iterdir()
-                              if d.is_dir() and d != out_dir and d.name.startswith(prefix))
-    found = []
-    for d in candidate_dirs:
-        for suffix in _GEOJSON_SUFFIXES:
-            found.extend(d.rglob(f"*{suffix}"))
-    return sorted(set(found))
+    return sorted(p for p in out_dir.rglob("*") if p.suffix in _GEOJSON_SUFFIXES and p.is_file())

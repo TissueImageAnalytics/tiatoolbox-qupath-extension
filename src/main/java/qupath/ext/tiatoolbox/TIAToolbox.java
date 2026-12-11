@@ -8,13 +8,16 @@ import qupath.ext.tiatoolbox.core.InferenceRequest;
 import qupath.ext.tiatoolbox.core.InferenceResponse;
 import qupath.ext.tiatoolbox.core.ProgressListener;
 import qupath.ext.tiatoolbox.core.ResultImporter;
+import qupath.ext.tiatoolbox.core.TiaRunner;
 import qupath.ext.tiatoolbox.core.TrainingRequest;
 import qupath.ext.tiatoolbox.core.TrainingResponse;
 import qupath.ext.tiatoolbox.install.RuntimePaths;
 import qupath.ext.tiatoolbox.ui.ModelInfo;
 import qupath.ext.tiatoolbox.ui.TIAPrefs;
+import qupath.ext.tiatoolbox.ui.TrainedModelInfo;
 import qupath.lib.images.ImageData;
 import qupath.lib.scripting.QP;
+import qupath.lib.objects.PathObject;
 
 import java.awt.image.BufferedImage;
 import java.io.IOException;
@@ -23,9 +26,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.HashSet;
+import java.nio.file.FileAlreadyExistsException;
 import java.util.List;
-import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Public scripting API for the TIAToolbox QuPath extension.
@@ -54,49 +59,83 @@ public final class TIAToolbox {
 
     // -- Bridge singleton -----------------------------------------------------
 
-    private static final Object BRIDGE_LOCK = new Object();
-    private static BridgeManager BRIDGE;
-    private static volatile boolean shutdownHookRegistered;
+    // One Python process. Hold this lock from interpreter selection through the
+    // response, so neither another executable nor a reinstall can replace it.
+    private static final ReentrantLock RUNTIME = new ReentrantLock(true);
+    private static volatile BridgeManager bridge;
+    private static boolean shutdownHookRegistered;
+    private static volatile boolean installing;
 
-    /**
-     * Close the Python sidecar if one is running. Called from a JVM shutdown
-     * hook; users normally don't need to invoke this directly.
-     */
+    /** Close the idle sidecar, waiting for any active call to finish. */
     public static void closeBridge() {
-        synchronized (BRIDGE_LOCK) {
-            if (BRIDGE != null) {
-                try {
-                    BRIDGE.close();
-                } catch (Exception e) {
-                    logger.debug("BridgeManager.close failed (ignored)", e);
-                }
-                BRIDGE = null;
+        RUNTIME.lock();
+        try {
+            if (bridge != null) {
+                bridge.close();
+                bridge = null;
             }
+        } finally {
+            RUNTIME.unlock();
         }
     }
 
-    private static BridgeManager acquireBridge(Path pythonExe) {
-        synchronized (BRIDGE_LOCK) {
-            if (BRIDGE != null && !pythonExe.equals(BRIDGE.pythonExe())) {
-                logger.info("Python executable changed ({} → {}); restarting sidecar",
-                        BRIDGE.pythonExe(), pythonExe);
-                try {
-                    BRIDGE.close();
-                } catch (Exception ignored) { }
-                BRIDGE = null;
-            }
-            if (BRIDGE == null) {
-                BRIDGE = new BridgeManager(pythonExe);
-                registerShutdownHookOnce();
-            }
-            return BRIDGE;
+    public interface RuntimeInstallGuard extends AutoCloseable {
+        @Override void close();
+    }
+
+    /** Reserve the runtime for installation, without interrupting someone else's job. */
+    public static RuntimeInstallGuard beginRuntimeInstall() {
+        if (RUNTIME.isHeldByCurrentThread() || !RUNTIME.tryLock()) {
+            throw new IllegalStateException("TIAToolbox is busy. Finish the current run or installation first.");
         }
+        try {
+            closeBridge();
+            installing = true;
+            return () -> {
+                installing = false;
+                RUNTIME.unlock();
+            };
+        } catch (RuntimeException e) {
+            RUNTIME.unlock();
+            throw e;
+        }
+    }
+
+    private static void checkCancelled(ProgressListener listener) {
+        if (Thread.currentThread().isInterrupted() || listener.isCancelled()) {
+            throw new CancellationException("TIAToolbox run cancelled.");
+        }
+    }
+
+    private static void reserveRuntime(ProgressListener listener) {
+        try {
+            do {
+                checkCancelled(listener);
+                if (installing) throw new IllegalStateException("Wait for the Python runtime installation to finish.");
+            } while (!RUNTIME.tryLock(200, TimeUnit.MILLISECONDS));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new CancellationException("TIAToolbox run cancelled.");
+        }
+    }
+
+    private static TiaRunner runner(Path pythonExe) throws Exception {
+        if (bridge != null && !pythonExe.equals(bridge.pythonExe())) closeBridge();
+        if (bridge == null) {
+            bridge = new BridgeManager(pythonExe);
+            registerShutdownHookOnce();
+        }
+        return bridge.runner();
     }
 
     private static void registerShutdownHookOnce() {
         if (shutdownHookRegistered) return;
-        Runtime.getRuntime().addShutdownHook(
-                new Thread(TIAToolbox::closeBridge, "tiatoolbox-bridge-shutdown"));
+        // At JVM shutdown a training callback may be waiting for a JavaFX
+        // dialog that can no longer run. Do not wait for its runtime lock.
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            var current = bridge;
+            if (current != null) current.close();
+        }, "tiatoolbox-bridge-shutdown"));
         shutdownHookRegistered = true;
     }
 
@@ -167,11 +206,13 @@ public final class TIAToolbox {
         /** Override the human-readable label list for the model's classes. */
         public Builder classes(List<String> classes) { this.classes = classes; return this; }
 
-        /** Use a training artifact manifest instead of a bundled model name. */
+        /** Use a TIAToolbox training directory or its model_config.yaml file. */
         public Builder artifactPath(String artifactPath) {
             this.artifactPath = artifactPath;
             if (artifactPath != null && !artifactPath.isBlank()) {
-                this.engine = "patch_predictor";
+                // The exported IO configuration selects the engine and class labels.
+                this.engine = null;
+                this.classes = null;
                 this.model = artifactRunName(artifactPath);
             }
             return this;
@@ -182,7 +223,7 @@ public final class TIAToolbox {
                 var path = Path.of(artifactPath.trim());
                 var fileName = path.getFileName();
                 if (fileName != null
-                        && "training_artifact.json".equals(fileName.toString())
+                        && TrainedModelInfo.CONFIG_FILENAME.equals(fileName.toString())
                         && path.getParent() != null
                         && path.getParent().getFileName() != null) {
                     return path.getParent().getFileName().toString();
@@ -208,7 +249,7 @@ public final class TIAToolbox {
         public TIAToolbox build() {
             if ((model == null || model.isBlank()) && (artifactPath == null || artifactPath.isBlank()))
                 throw new IllegalStateException("model is required");
-            if (engine == null || engine.isBlank())
+            if ((artifactPath == null || artifactPath.isBlank()) && (engine == null || engine.isBlank()))
                 throw new IllegalStateException(
                         "engine is required (use .model(<known>) or .engine(<name>))");
             return new TIAToolbox(this);
@@ -232,8 +273,7 @@ public final class TIAToolbox {
 
     /** This run's output folder, created lazily on the first {@code run(...)}. */
     private Path runResultsDir;
-    /** Per-image subfolder names already used this run (avoids clobbering). */
-    private final Set<String> usedSubdirNames = new HashSet<>();
+    private int imageIndex;
 
     private TIAToolbox(Builder b) {
         this.model = b.model;
@@ -267,44 +307,53 @@ public final class TIAToolbox {
      * Used by the GUI to bridge progress events to the JavaFX status label.
      */
     public int run(ImageData<BufferedImage> imageData, ProgressListener listener) {
-        if (imageData == null)
-            throw new IllegalArgumentException("imageData must not be null");
+        var objects = predict(imageData, listener);
+        checkCancelled(listener);
+        return ResultImporter.addPredictions(imageData, objects);
+    }
 
+    /** Run and parse predictions without touching the hierarchy until the caller is ready to commit. */
+    public List<PathObject> predict(ImageData<BufferedImage> imageData, ProgressListener listener) {
+        return predictWithStats(imageData, listener).objects();
+    }
+
+    /** Objects ready for import, with separate counts for export repairs and image clipping. */
+    public record Predictions(List<PathObject> objects, int clipped, int outside,
+                              InferenceResponse.Geometry geometry) {}
+
+    public Predictions predictWithStats(ImageData<BufferedImage> imageData, ProgressListener listener) {
+        if (imageData == null) throw new IllegalArgumentException("imageData must not be null");
         var wsiPath = filePathOf(imageData);
-        if (wsiPath == null)
-            throw new IllegalStateException(
-                    "Image has no file path on disk; cannot run inference.");
+        if (wsiPath == null) throw new IllegalStateException("Image has no file path on disk; cannot run inference.");
 
-        var pythonPath = resolvePythonExe();
+        reserveRuntime(listener);
+        try {
+            checkCancelled(listener);
+            var runner = runner(resolvePythonExe());
+            checkCancelled(listener);
+            var saveDir = imageSaveDir(wsiPath);
+            var request = new InferenceRequest(engine, model, wsiPath.toAbsolutePath().toString(),
+                    saveDir.toAbsolutePath().toString(), device, batchSize, numWorkers, classes,
+                    artifactPath, autoGetMask, visibleBoundsFor(imageData));
 
-        var saveDir = imageSaveDir(wsiPath);
-
-        var request = new InferenceRequest(
-                engine, model,
-                wsiPath.toAbsolutePath().toString(),
-                saveDir.toAbsolutePath().toString(),
-                device, batchSize, numWorkers, classes, artifactPath, autoGetMask,
-                visibleBoundsFor(imageData));
-
-        var bridge = acquireBridge(pythonPath);
-
-        // Serialise concurrent inference calls — the Python engine isn't
-        // designed to handle two .run() invocations at once.
-        synchronized (bridge) {
-            try {
-                var runner = bridge.runner();
-                var responseJson = runner.runInference(request.toJson(), listener);
-                var response = InferenceResponse.fromJson(responseJson);
-                if (!response.ok()) {
-                    var msg = response.message() == null ? "Inference failed" : response.message();
-                    throw new RuntimeException(msg);
-                }
-                return ResultImporter.importGeoJson(imageData, response.geojson());
-            } catch (RuntimeException e) {
-                throw e;
-            } catch (Exception e) {
-                throw new RuntimeException(e);
+            var response = InferenceResponse.fromJson(runner.runInference(request.toJson(), listener));
+            checkCancelled(listener);
+            if (!response.ok()) {
+                throw new RuntimeException(response.message() == null ? "Inference failed" : response.message());
             }
+            listener.onStatus("Reading predictions and checking image bounds…");
+            var result = ResultImporter.readPredictionsWithStats(imageData, response.geojson(), model,
+                    runResultsDir.getFileName().toString());
+            checkCancelled(listener);
+            logger.info("Predictions for {}: {} ready for import, {} clipped, {} outside image",
+                    wsiPath.getFileName(), result.objects().size(), result.clipped(), result.dropped());
+            return new Predictions(result.objects(), result.clipped(), result.dropped(), response.geometry());
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        } finally {
+            RUNTIME.unlock();
         }
     }
 
@@ -322,29 +371,29 @@ public final class TIAToolbox {
     /**
      * Resolve a per-image output subfolder under this run's results folder,
      * creating the parent run folder on first use. Each image gets its own
-     * subfolder so a batch never clobbers earlier results (the engine wipes its
-     * {@code save_dir} when {@code overwrite=true}).
+     * subfolder so a batch never clobbers earlier results.
      */
     private synchronized Path imageSaveDir(Path wsiPath) {
         if (runResultsDir == null) {
             var stamp = LocalDateTime.now().format(RUN_DIR_TIMESTAMP);
-            var dir = resultsRoot().resolve("tiatoolbox_" + sanitize(model) + "_" + stamp);
+            var root = resultsRoot();
+            var name = "tiatoolbox_" + sanitize(model) + "_" + stamp;
             try {
-                Files.createDirectories(dir);
+                Files.createDirectories(root);
+                for (int i = 1; ; i++) {
+                    try {
+                        runResultsDir = Files.createDirectory(root.resolve(i == 1 ? name : name + "_" + i));
+                        break;
+                    } catch (FileAlreadyExistsException ignored) {
+                        // Another run started within this second.
+                    }
+                }
             } catch (IOException e) {
-                throw new RuntimeException("Failed to create results directory: " + dir, e);
+                throw new RuntimeException("Failed to create results directory under " + root, e);
             }
-            runResultsDir = dir;
         }
-
-        // Name the subfolder after the slide (matching the .json written inside),
-        // disambiguating with a counter if two slides share a name this run.
-        var base = sanitize(stemOf(wsiPath));
-        var name = base;
-        for (int n = 2; !usedSubdirNames.add(name); n++) {
-            name = base + "_" + n;
-        }
-        return runResultsDir.resolve(name);
+        // A numeric prefix also disambiguates names on case-insensitive storage.
+        return runResultsDir.resolve(++imageIndex + "-" + sanitize(stemOf(wsiPath)));
     }
 
     /**
@@ -401,43 +450,65 @@ public final class TIAToolbox {
         var p = RuntimePaths.installedPython();
         if (p == null)
             throw new IllegalStateException(
-                    "Python runtime not installed. Use Extensions → TIAToolbox → "
+                    "Install or update the Python runtime using Extensions → TIAToolbox → "
                             + "Install Python runtime…");
         return p;
     }
 
+    // Guard admission separately from RUNTIME. Cancellation must reach Python
+    // during a blocking call, and a second training request must never queue.
+    private static final Object TRAINING = new Object();
+    private static ProgressListener trainingOwner;
+    private static TiaRunner activeTrainer;
+
     /** Run a project training request through the shared Python sidecar. */
     public static TrainingResponse train(TrainingRequest request, ProgressListener listener) {
-        var python = RuntimePaths.installedPython();
-        if (python == null) {
-            throw new IllegalStateException(
-                    "Python runtime not installed. Use Extensions → TIAToolbox → "
-                            + "Install Python runtime…");
+        if (listener == null) listener = NoOpListener.INSTANCE;
+        synchronized (TRAINING) {
+            if (trainingOwner != null) throw new IllegalStateException("A training run is already in progress.");
+            trainingOwner = listener;
         }
-        var bridge = acquireBridge(python);
-        synchronized (bridge) {
+        try {
+            reserveRuntime(listener);
             try {
-                var responseJson = bridge.runner().runTraining(request.toJson(), listener);
-                var response = TrainingResponse.fromJson(responseJson);
+                var python = RuntimePaths.installedPython();
+                if (python == null) throw new IllegalStateException(
+                        "Install or update the Python runtime using Extensions → TIAToolbox → Install Python runtime…");
+                var runner = runner(python);
+                synchronized (TRAINING) {
+                    checkCancelled(listener);
+                    activeTrainer = runner;
+                }
+                var response = TrainingResponse.fromJson(runner.runTraining(request.toJson(), listener));
+                checkCancelled(listener);
                 if (!response.ok()) {
-                    var msg = response.message() == null ? "Training failed" : response.message();
-                    throw new RuntimeException(msg);
+                    throw new RuntimeException(response.message() == null ? "Training failed" : response.message());
                 }
                 return response;
-            } catch (RuntimeException e) {
-                throw e;
-            } catch (Exception e) {
-                throw new RuntimeException(e);
+            } finally {
+                synchronized (TRAINING) { activeTrainer = null; }
+                RUNTIME.unlock();
             }
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        } finally {
+            synchronized (TRAINING) { trainingOwner = null; }
         }
     }
 
-    /** Request best-effort cancellation of active training. */
+    /** Request best-effort cancellation of active training from a script. */
     public static void cancelTraining() {
-        synchronized (BRIDGE_LOCK) {
-            if (BRIDGE == null) return;
+        cancelTraining(null);
+    }
+
+    /** A delayed stop from a dialog must never affect the next run. */
+    public static void cancelTraining(ProgressListener owner) {
+        synchronized (TRAINING) {
+            if (activeTrainer == null || (owner != null && trainingOwner != owner)) return;
             try {
-                BRIDGE.runner().cancelTraining();
+                activeTrainer.cancelTraining();
             } catch (Exception e) {
                 logger.debug("cancelTraining failed", e);
             }
