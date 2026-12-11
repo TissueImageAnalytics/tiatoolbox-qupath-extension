@@ -29,7 +29,7 @@ public final class RuntimeInstaller {
     private static final String RES_BASE = "qupath/ext/tiatoolbox/runtime/";
 
     /** Python version uv should provision into the venv. */
-    private static final String TARGET_PYTHON = "3.11";
+    private static final String TARGET_PYTHON = "3.12";
 
     /** Source override written into site-packages for editable local clones. */
     private static final String LOCAL_TIA_PTH = "qupath_tiatoolbox_local_tiatoolbox.pth";
