@@ -1,6 +1,6 @@
 name: release
 
-# Push a tag like v0.6.1 and this workflow:
+# Push a tag like v0.7.0 and this workflow:
 #   1. builds the extension jar,
 #   2. creates a GitHub release for the tag with the jar attached,
 #   3. adds that release to the QuPath catalog (TissueImageAnalytics/qupath-catalog),

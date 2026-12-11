@@ -1,6 +1,6 @@
 [project]
 name = "qupath-tiatoolbox-runtime"
-version = "0.6.1"
+version = "0.7.0"
 description = "Runtime env for the TIAToolbox QuPath extension (uv-managed)."
 requires-python = "==3.12.*"
 dependencies = [
