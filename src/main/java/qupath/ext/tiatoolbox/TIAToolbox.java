@@ -21,7 +21,6 @@ import qupath.lib.objects.PathObject;
 
 import java.awt.image.BufferedImage;
 import java.io.IOException;
-import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
@@ -323,7 +322,7 @@ public final class TIAToolbox {
 
     public Predictions predictWithStats(ImageData<BufferedImage> imageData, ProgressListener listener) {
         if (imageData == null) throw new IllegalArgumentException("imageData must not be null");
-        var wsiPath = filePathOf(imageData);
+        var wsiPath = ImageServerCoordinates.sourcePath(imageData.getServer());
         if (wsiPath == null) throw new IllegalStateException("Image has no file path on disk; cannot run inference.");
 
         reserveRuntime(listener);
@@ -513,12 +512,6 @@ public final class TIAToolbox {
                 logger.debug("cancelTraining failed", e);
             }
         }
-    }
-
-    private static Path filePathOf(ImageData<BufferedImage> imageData) {
-        URI uri = imageData.getServer().getURIs().stream().findFirst().orElse(null);
-        if (uri == null) return null;
-        try { return Path.of(uri); } catch (Exception e) { return null; }
     }
 
     private static final class NoOpListener implements ProgressListener {

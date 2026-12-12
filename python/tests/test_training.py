@@ -7,6 +7,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -21,9 +22,13 @@ from PIL import Image
 from qupath_tiatoolbox import training
 from qupath_tiatoolbox.compact_unet import CompactUNet
 from shapely.geometry import box, mapping
+from tiatoolbox.annotation import SQLiteStore
 from tiatoolbox.models.engine.io_config import IOPatchPredictorConfig, IOSegmentorConfig
 from tiatoolbox.models.training import load_trained_model
 from tiatoolbox.wsicore.wsireader import VirtualWSIReader, WSIReader
+
+# Exported by QuPath 0.7.0 with the same PathIO options as TrainingProject.
+QUPATH_AREAS = Path(__file__).parent / "fixtures" / "qupath-areas.geojson"
 
 
 @pytest.fixture
@@ -52,7 +57,23 @@ def tiny_slide(tmp_path, monkeypatch):
     return {"name": path.name, "wsi_path": str(path), "geojson_path": str(annotations)}
 
 
-def test_default_loader_workers(tmp_path, tiny_slide, monkeypatch):
+@pytest.mark.parametrize("segmentation", [False, True])
+def test_training_defaults_and_overrides(segmentation):
+    defaults = training._resolve_options({}, segmentation=segmentation)
+    assert defaults["epochs"] == 10
+    assert defaults["patch_size"] == defaults["stride"] == 256
+    assert defaults["augmentation"] == "light"
+    assert defaults["jitter"] == 0
+
+    custom = training._resolve_options(
+        {"patch_size": 128, "epochs": 1, "augmentation": "none"}, segmentation=segmentation
+    )
+    assert custom["epochs"] == 1
+    assert custom["stride"] == 128
+    assert custom["augmentation"] == "none"
+
+
+def test_default_loader_workers_and_training_only_augmentation(tmp_path, tiny_slide, monkeypatch):
     # Inspect both loaders before iteration starts any child processes.
     trainer = Mock()
     trainer.return_value.best_epoch = 1
@@ -69,6 +90,7 @@ def test_default_loader_workers(tmp_path, tiny_slide, monkeypatch):
         loader = trainer.call_args.kwargs[name]
         assert loader.num_workers == 4
         assert loader.persistent_workers
+        assert (loader.dataset.dataset.pair_transform is not None) == (name == "train_loader")
 
 
 def test_sidecar_workers_on_calibrated_tiffs(tmp_path, tiny_slide):
@@ -95,16 +117,25 @@ def test_sidecar_workers_on_calibrated_tiffs(tmp_path, tiny_slide):
         "output_dir": str(tmp_path),
     }
     script = textwrap.dedent("""
-        import json, sys, threading
+        import json, multiprocessing, sys, threading
         from concurrent.futures import ThreadPoolExecutor
         sys.path.insert(0, sys.argv[1])
         from qupath_tiatoolbox.bridge import TIATask
+
+        workers = []
+        class Listener:
+            def onStatus(self, message):
+                if message.startswith("Epoch "):
+                    workers.append({p.pid for p in multiprocessing.active_children()})
+
         task = TIATask(threading.Event())
         with ThreadPoolExecutor(max_workers=1) as pool:
-            result = json.loads(pool.submit(task.runTraining, sys.stdin.read(), None).result())
+            result = json.loads(pool.submit(task.runTraining, sys.stdin.read(), Listener()).result())
         assert result["status"] == "ok", result
         assert result["train_samples"] == result["val_samples"] == 4
-        assert len(result["history"]) == 2 and "val_loss" in result["history"][1]
+        assert "history" not in result
+        # Two workers per loader must survive from the first epoch into the second.
+        assert len(workers) == 2 and len(workers[0]) == 4 and workers[0] == workers[1], workers
     """)
     # Use the same sidecar sources as pytest, including under isolated Python.
     source = str(Path(training.__file__).resolve().parents[1])
@@ -113,6 +144,8 @@ def test_sidecar_workers_on_calibrated_tiffs(tmp_path, tiny_slide):
         input=json.dumps(request), text=True, check=True, timeout=180,
         env=dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", CUDA_VISIBLE_DEVICES="-1"),
     )
+    history = json.loads((tmp_path / "history.json").read_text(encoding="utf-8"))
+    assert len(history) == 2 and "val_loss" in history[1]
 
 
 @pytest.mark.parametrize(
@@ -134,6 +167,7 @@ def test_train_and_reload(tmp_path, tiny_slide, task, model_type, backbone, vali
             "device": "cpu",
             # The in-memory slide reader is monkeypatched only in this process.
             "num_workers": 0,
+            "epochs": 1,
             "batch_size": 2,
             "patch_size": 64,
             "mpp": 8,
@@ -149,8 +183,9 @@ def test_train_and_reload(tmp_path, tiny_slide, task, model_type, backbone, vali
     assert Path(result["artifact"]) == tmp_path / "model_config.yaml"
     assert result["train_samples"] == 2
     assert result["val_samples"] == (2 if validation else 0)
-    assert ("val_loss" in result["history"][0]) == validation
-    assert np.isfinite(result["history"][0]["train_loss"])
+    history = json.loads((tmp_path / "history.json").read_text(encoding="utf-8"))
+    assert ("val_loss" in history[0]) == validation
+    assert np.isfinite(history[0]["train_loss"])
     listener.onStatus.assert_any_call("train step 1/1")
     preview = json.loads(listener.confirmTraining.call_args.args[0])
     config = json.loads((tmp_path / "training_config.json").read_text())
@@ -170,8 +205,8 @@ def test_train_and_reload(tmp_path, tiny_slide, task, model_type, backbone, vali
         assert config.ignore_index == 0
         assert model.class_dict == {0: "Background", 1: "Stroma", 2: "Tumor"}
         for index in model.class_dict:
-            assert f"train_iou_{index}" in result["history"][0]
-            assert f"val_dice_{index}" in result["history"][0]
+            assert f"train_iou_{index}" in history[0]
+            assert f"val_dice_{index}" in history[0]
     else:
         assert isinstance(config, IOPatchPredictorConfig)
         assert model.class_dict == {0: "Stroma", 1: "Tumor"}
@@ -260,11 +295,46 @@ def test_classification_checks_sampled_labels_before_training(tmp_path, tiny_sli
     listener.confirmTraining.assert_not_called()
 
 
-def test_preview_handles_utf8_hierarchies_and_missing_validation_class(tmp_path, tiny_slide):
+def test_qupath_area_export_preserves_class_paths_and_applies_the_display_origin(tmp_path):
+    slide = training._SlideSpec("Crop", tmp_path / "slide.svs", QUPATH_AREAS, "train", 100, 200)
+    (path,) = training._build_stores([slide], tmp_path, None)
+    with closing(SQLiteStore(path)) as store:
+        bounds = {a.properties["class"]: a.geometry.bounds for a in store.values()}
+    assert bounds == {
+        "Tumeur: Positive": (104, 204, 160, 324),
+        "Stromă: Positive": (168, 204, 224, 324),
+        "Artefact*": (100, 200, 103, 203),
+    }
+
+
+def test_equal_area_mask_ties_are_repeatable_across_imports(tmp_path, tiny_slide):
     path = Path(tiny_slide["geojson_path"])
-    data = json.loads(path.read_text())
-    for feature, parent in zip(data["features"], ("Tumeur", "Stromă"), strict=True):
-        feature["properties"]["classification"] = {"names": [parent, "Positive"]}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    first, second = data["features"]
+    first["id"], second["id"] = "b", "a"
+    second["geometry"] = first["geometry"]
+    slide = training._SlideSpec("Crop", tmp_path / "slide.svs", path, "train")
+    builder = training._target_builder("semantic_segmentation", {"Stroma": 1, "Tumor": 2}, {})
+
+    def import_mask():
+        path.write_text(json.dumps(data), encoding="utf-8")
+        (db,) = training._build_stores([slide], tmp_path, None)
+        with closing(SQLiteStore(db)) as store:
+            mask = builder.create_target(store=store, patch_bounds=(0, 0, 128, 128), output_shape=(128, 128))
+            return set(store.keys()), mask
+
+    keys, mask = import_mask()
+    assert keys == import_mask()[0]
+    assert mask[20, 20] == 1
+    data["features"].reverse()
+    np.testing.assert_array_equal(import_mask()[1], mask)
+
+
+@pytest.mark.parametrize("sampling", ["capped", "balanced"])
+def test_preview_handles_utf8_hierarchies_and_missing_validation_class(tmp_path, tiny_slide, sampling):
+    path = Path(tiny_slide["geojson_path"])
+    data = json.loads(QUPATH_AREAS.read_text(encoding="utf-8"))
+    data["features"] = data["features"][:2]  # Artefact* was left unchecked.
     path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     val = tmp_path / "val.geojson"
     val.write_text(json.dumps(dict(data, features=data["features"][:1])))
@@ -277,7 +347,7 @@ def test_preview_handles_utf8_hierarchies_and_missing_validation_class(tmp_path,
             dict(tiny_slide, split="val", geojson_path=str(val)),
         ],
         "output_dir": str(tmp_path),
-        "options": {"patch_size": 64, "mpp": 8},
+        "options": {"patch_size": 64, "mpp": 8, "sampling": sampling},
     }
     with pytest.raises(training.TrainingCancelled):
         training.run_training(request, listener=listener)
@@ -354,13 +424,13 @@ def test_balanced_compact_segmentation(tmp_path, tiny_slide):
     listener.onStatus.assert_any_call("train step 3/3")
     listener.onStatus.assert_any_call("val step 2/2")
     config = json.loads((tmp_path / "training_config.json").read_text())
-    history = json.loads((tmp_path / "history.json").read_text())
+    history = json.loads((tmp_path / "history.json").read_text(encoding="utf-8"))
     assert config["grid_patches"] == 8
     assert config["options"]["min_fraction"] == 0.05
     assert result["train_samples"] == result["val_samples"] == 4
     assert config["preview"]["draws"] == 6
     assert config["preview"]["train_counts"] == {"Stroma": 2, "Tumor": 2}
-    assert history == result["history"]
+    assert len(history) == 2
     assert history[1]["lr"] == pytest.approx(5e-4)
     assert "val_dice_0" in history[0]
     best = max(history, key=lambda row: row["val_dice"])
@@ -382,7 +452,6 @@ def test_balanced_sampling_uses_shared_grid_and_picklable_transforms(tmp_path, t
         {
             "sampling": "balanced",
             "jitter": 4,
-            "augmentation": "light",
             "patch_size": 64,
             "mpp": 8,
             "ignore_unlabelled": True,

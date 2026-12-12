@@ -67,13 +67,8 @@ record TrainingPreview(Map<String, Integer> train_counts, Map<String, Integer> v
         }
         if (options.include_predictions()) content.getChildren().add(label(text("predictions")));
         content.getChildren().add(label(text("saved")));
-        var io = options.patch_size() - 2 * options.inference_margin();
-        var predictionStride = switch (request.model().model_type()) {
-            case "CompactUNet" -> io;
-            case "EfficientUNetTissueMaskModel" -> Math.min(options.stride(), io);
-            default -> options.stride();
-        };
-        content.getChildren().add(label(TrainingPlan.strideHint(options.patch_size(), options.stride(), predictionStride)));
+        content.getChildren().add(label(TrainingPlan.strideHint(request.model().model_type(),
+                options.patch_size(), options.stride(), options.inference_margin())));
         for (var warning : warnings) {
             var message = label(warning);
             message.setStyle("-fx-font-weight: bold;");

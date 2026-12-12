@@ -106,7 +106,14 @@ final class TrainingPlan {
         return inputs.stream().map(input -> assignments.get(sourceGroups.get(input.source()))).toList();
     }
 
-    static String strideHint(int size, int stride, int predictionStride) {
+    /** Both setup and review must describe the stride saved in the model's IO configuration. */
+    static String strideHint(String modelType, int size, int stride, int margin) {
+        int predictionStride = switch (modelType) {
+            case "CompactUNet" -> size - 2 * margin;
+            case "EfficientUNetTissueMaskModel" -> Math.min(size, stride);
+            default -> stride;
+        };
+        if (predictionStride <= 0) return "";
         double cost = Math.pow((double) size / predictionStride, 2);
         String hint = MessageFormat.format(RES.getString("training.stride-hint"), predictionStride);
         if (stride > size) {

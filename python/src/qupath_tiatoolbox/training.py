@@ -16,6 +16,8 @@ from typing import Any
 
 import numpy as np
 import torch
+from shapely.affinity import translate
+from shapely.geometry import shape
 from tiatoolbox.annotation import Annotation, SQLiteStore
 from tiatoolbox.models.architecture.efficientunet_tissue_mask_model import (
     EfficientUNetTissueMaskModel,
@@ -150,10 +152,10 @@ def _check_cancelled(event: Any) -> None:
 def _resolve_options(payload: dict[str, Any], *, segmentation: bool) -> dict[str, Any]:
     options = {
         "device": "auto",
-        "epochs": 1,
+        "epochs": 10,
         "batch_size": 8,
         "num_workers": 4,
-        "patch_size": 224,
+        "patch_size": 256,
         "mpp": 0.5,
         "seed": 1,
         "log_every_n_steps": 20,
@@ -162,7 +164,7 @@ def _resolve_options(payload: dict[str, Any], *, segmentation: bool) -> dict[str
         "ignore_unlabelled": False,
         "sampling": "capped",
         "samples_per_epoch": 384,
-        "augmentation": "none",
+        "augmentation": "light",
         "jitter": 0,
         "optimizer": "adam",
         "learning_rate": 1e-4,
@@ -224,7 +226,10 @@ def run_training(
     listener: Any = None,
     cancel_event: Any = None,
 ) -> dict[str, Any]:
-    """Run a QuPath project training workflow."""
+    """Train on a QuPath project and return a checkpoint summary.
+
+    The live results view and reopened runs both read history.json from the run folder.
+    """
     _safe_status(listener, "Preparing training data...")
 
     task_type = str(request.get("task_type") or "patch_classification")
@@ -463,7 +468,6 @@ def _fit_model(
     return {
         "artifact": str(artifact_path),
         "output_dir": str(output_dir),
-        "history": history,
         "best_epoch": trainer.best_epoch,
         "best_metric": monitor,
         "best_value": config.get("best_value"),
@@ -615,6 +619,34 @@ def _safe_store_stem(slide: _SlideSpec, index: int) -> str:
     return f"{slide.split}-{index:04d}-{stem}"
 
 
+def _qupath_annotation(feature: dict[str, Any], slide: _SlideSpec) -> Annotation:
+    """Convert an exported QuPath area to a labelled full-slide geometry."""
+    geometry = shape(feature["geometry"])
+    if slide.origin_x or slide.origin_y:
+        geometry = translate(geometry, xoff=slide.origin_x, yoff=slide.origin_y)
+    props = feature["properties"]
+    classification = props.get("classification")
+    if isinstance(classification, dict):
+        # QuPath serialises a derived PathClass as its ordered list of names.
+        names = classification.get("names")
+        if isinstance(names, list) and names:
+            props["class"] = ": ".join(names)
+        elif classification.get("name") is not None:
+            props["class"] = str(classification["name"])
+    if "objectType" in props:
+        props["type"] = props.pop("objectType")
+    return Annotation(geometry, props)
+
+
+def _write_areas(store: SQLiteStore, slide: _SlideSpec) -> None:
+    features = json.loads(slide.geojson_path.read_text(encoding="utf-8"))["features"]
+    # TIAToolbox breaks equal-area mask ties by store key. add_from_geojson
+    # generates fresh UUIDs, so use QuPath IDs and disambiguate missing or repeated IDs.
+    keys = [f"{feature.get('id', '')}:{i:010d}" for i, feature in enumerate(features)]
+    store.append_many((_qupath_annotation(feature, slide) for feature in features), keys=keys)
+    store.commit()
+
+
 def _build_stores(
     slides: list[_SlideSpec],
     stores_dir: Path,
@@ -629,21 +661,8 @@ def _build_stores(
         store_path = stores_dir / f"{_safe_store_stem(slide, index)}.db"
         if store_path.exists():
             store_path.unlink()
-        store = SQLiteStore(store_path)
-        try:
-            # PathIO writes UTF-8. Passing a path makes TIAToolbox use the OS locale.
-            with slide.geojson_path.open(encoding="utf-8") as annotations:
-                store.add_from_geojson(
-                    annotations,
-                    transform=lambda annotation, slide=slide: _qupath_transform(
-                        annotation,
-                        origin_x=slide.origin_x,
-                        origin_y=slide.origin_y,
-                    ),
-                )
-            store.commit()
-        finally:
-            store.close()
+        with closing(SQLiteStore(store_path)) as store:
+            _write_areas(store, slide)
         stores.append(store_path)
     return stores
 
@@ -881,48 +900,6 @@ def _capped_subset(
         f"{evaluated}/{len(dataset)} candidates ({ignored} ignored).",
     )
     return Subset(dataset, sorted(selected)), counts
-
-
-def _qupath_transform(
-    annotation: Annotation,
-    *,
-    origin_x: float = 0.0,
-    origin_y: float = 0.0,
-) -> Annotation:
-    props = annotation.properties
-    classification = props.get("classification")
-    if isinstance(classification, dict):
-        # QuPath serialises a derived PathClass as its ordered list of names.
-        names = classification.get("names")
-        name = classification.get("name")
-        if isinstance(names, list) and names:
-            props["class"] = ": ".join(names)
-        elif name is not None:
-            props["class"] = str(name)
-    if "measurements" in props:
-        measurements = props.pop("measurements")
-        if isinstance(measurements, dict):
-            props.update(measurements)
-        elif isinstance(measurements, list):
-            for measurement in measurements:
-                if (
-                    isinstance(measurement, dict)
-                    and "name" in measurement
-                    and "value" in measurement
-                ):
-                    props[str(measurement["name"])] = measurement["value"]
-    if "objectType" in props:
-        props["type"] = props.pop("objectType")
-    if origin_x != 0.0 or origin_y != 0.0:
-        try:
-            from shapely.affinity import translate
-        except ImportError as exc:  # pragma: no cover - tiatoolbox depends on shapely
-            raise RuntimeError("Shapely is required to offset QuPath training annotations") from exc
-        return Annotation(
-            translate(annotation.geometry, xoff=origin_x, yoff=origin_y),
-            props,
-        )
-    return annotation
 
 
 def _safe_status(listener: Any, message: str) -> None:

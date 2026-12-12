@@ -129,10 +129,19 @@ class TrainingPlanTest {
 
     @Test
     void warnsAboutGapsAndHighOverlapOnlyWhenRelevant() {
-        assertTrue(TrainingPlan.strideHint(96, 224, 224).contains("gaps between predictions"));
-        assertTrue(TrainingPlan.strideHint(96, 224, 96).contains("Training skips"));
-        assertTrue(TrainingPlan.strideHint(96, 96, 2).contains("prediction tiles"));
-        assertFalse(TrainingPlan.strideHint(96, 96, 96).contains("prediction tiles"));
+        assertTrue(TrainingPlan.strideHint("CNNModel", 96, 224, 0).contains("gaps between predictions"));
+        assertTrue(TrainingPlan.strideHint("EfficientUNetTissueMaskModel", 96, 224, 0).contains("Training skips"));
+        assertTrue(TrainingPlan.strideHint("CompactUNet", 96, 96, 47).contains("prediction tiles"));
+        assertFalse(TrainingPlan.strideHint("CompactUNet", 96, 96, 0).contains("prediction tiles"));
+    }
+
+    @Test
+    void strideHintMatchesTheExportedStepForEachModel() {
+        assertTrue(TrainingPlan.strideHint("TimmModel", 128, 160, 0).contains("160 px"));
+        assertTrue(TrainingPlan.strideHint("EfficientUNetTissueMaskModel", 128, 160, 0).contains("128 px"));
+        assertTrue(TrainingPlan.strideHint("EfficientUNetTissueMaskModel", 128, 80, 0).contains("80 px"));
+        assertTrue(TrainingPlan.strideHint("CompactUNet", 128, 80, 16).contains("96 px"));
+        assertTrue(TrainingPlan.strideHint("CompactUNet", 128, 80, 64).isEmpty());
     }
 
     @Test

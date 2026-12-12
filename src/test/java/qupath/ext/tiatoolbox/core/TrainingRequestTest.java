@@ -2,6 +2,7 @@ package qupath.ext.tiatoolbox.core;
 
 import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
+import qupath.ext.tiatoolbox.core.TrainingRequest.Options;
 
 import java.util.List;
 import java.util.Map;
@@ -20,12 +21,29 @@ class TrainingRequestTest {
         assertEquals("", options.group_metadata_key());
         assertFalse(options.include_predictions());
         assertFalse(options.ignore_unlabelled());
-        assertEquals("none", options.augmentation());
+        assertEquals("light", options.augmentation());
+        assertEquals(0, options.jitter());
         assertEquals("adam", options.optimizer());
         assertEquals("none", options.scheduler());
         assertEquals("loss", options.monitor());
         assertEquals(4, options.num_workers());
         assertEquals(0, options.inference_margin());
+    }
+
+    @Test
+    void groupedOptionsMatchEveryFieldOfTheFlatScriptConstructor() {
+        var grouped = new Options(
+                new Options.Run("cpu", 3, 8, 17, 2, 10),
+                new Options.Patches(128, 96, 1.5, 16),
+                new Options.Validation(0.2, "fold", "patient"),
+                new Options.Labels(true, false),
+                new Options.Sampling("balanced", 250, 0.01, 0.07, 512),
+                new Options.Augmentation("light", 4),
+                new Options.Optimization("adamw", 1e-3, 1e-4, "cosine", "dice"));
+        var flat = new Options("cpu", 3, 8, 1e-3, 128, 96, 1.5, 0.2, 250, 17, 0.01, 10,
+                "fold", true, "balanced", 0.07, 512, "light", 4, "adamw", 1e-4, "cosine", "dice", 2, 16,
+                "patient", false);
+        assertEquals(flat, grouped);
     }
 
     @Test

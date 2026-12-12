@@ -29,6 +29,7 @@ import org.slf4j.LoggerFactory;
 import qupath.ext.tiatoolbox.TIAToolbox;
 import qupath.ext.tiatoolbox.core.ProgressListener;
 import qupath.ext.tiatoolbox.core.TrainingRequest;
+import qupath.ext.tiatoolbox.core.TrainingRequest.Options;
 import qupath.ext.tiatoolbox.core.TrainingResponse;
 import qupath.ext.tiatoolbox.install.RuntimePaths;
 import qupath.fx.dialogs.Dialogs;
@@ -188,10 +189,10 @@ public class TrainingController {
         if (!System.getProperty("os.name", "").startsWith("Mac")) deviceChoice.getItems().add("cuda");
         deviceChoice.getSelectionModel().select("auto");
 
-        TrainingNumber.integer(epochsSpinner, "training.epochs", 1, 1000, 1, 1);
+        TrainingNumber.integer(epochsSpinner, "training.epochs", 1, 1000, 10, 1);
         TrainingNumber.integer(batchSpinner, "ui.batch-size", 1, 256, 8, 1);
-        TrainingNumber.integer(patchSizeSpinner, "training.patch-size", 32, 2048, 224, 16);
-        TrainingNumber.integer(strideSpinner, "training.stride", 32, 2048, 224, 16);
+        TrainingNumber.integer(patchSizeSpinner, "training.patch-size", 32, 2048, 256, 16);
+        TrainingNumber.integer(strideSpinner, "training.stride", 32, 2048, patchSizeSpinner.getValue(), 16);
         TrainingNumber.decimal(mppSpinner, "training.mpp", 0.05, 20.0, 0.5, 0.05);
         TrainingNumber.integer(maxPatchesSpinner, "training.max-patches", 1, 100000, 250, 1);
         TrainingNumber.integer(seedSpinner, "training.seed", 0, Integer.MAX_VALUE, 1, 1);
@@ -223,7 +224,7 @@ public class TrainingController {
         });
 
         setChoices(samplingChoice, "capped", "balanced");
-        setChoices(augmentationChoice, "none", "light");
+        setChoices(augmentationChoice, "light", "none");
         setChoices(optimizerChoice, "adam", "adamw");
         setChoices(schedulerChoice, "none", "cosine");
         setChoices(monitorChoice, "loss", "dice");
@@ -264,18 +265,15 @@ public class TrainingController {
     }
 
     private void updateStrideHint() {
+        var backbone = backboneChoice.getValue();
+        if (backbone == null) return;
         int size = patchSizeSpinner.getValue();
-        int stride = strideSpinner.getValue();
-        int output = size - 2 * marginSpinner.getValue();
-        boolean compact = COMPACT_UNET.equals(backboneChoice.getValue());
+        int margin = marginSpinner.getValue();
+        int output = size - 2 * margin;
         marginHint.setText(output > 0 ? MessageFormat.format(RES.getString("training.margin-hint"), output)
                 : RES.getString("training.error.margin"));
-        if (compact && output <= 0) {
-            strideHint.setText("");
-            return;
-        }
-        int inferenceStride = compact ? output : isSegmentation() ? Math.min(size, stride) : stride;
-        strideHint.setText(TrainingPlan.strideHint(size, stride, inferenceStride));
+        strideHint.setText(TrainingPlan.strideHint(parseBackbone(backbone).model_type(),
+                size, strideSpinner.getValue(), margin));
     }
 
     @FXML
@@ -463,12 +461,7 @@ public class TrainingController {
                 parseBackbone(backboneChoice.getValue()), options, resolveRunDirectory(), List.copyOf(openImages));
     }
 
-    private TrainingRequest buildTrainingRequest(TrainingProject.Settings settings, Consumer<String> status)
-            throws Exception {
-        return TrainingProject.export(settings, status);
-    }
-
-    private TrainingRequest.Options trainingOptions() {
+    private Options trainingOptions() {
         boolean compact = COMPACT_UNET.equals(backboneChoice.getValue());
         boolean balanced = "balanced".equals(samplingChoice.getValue());
         var splitKey = splitKeyField.getText().trim();
@@ -492,17 +485,18 @@ public class TrainingController {
         } else if (isSegmentation()) {
             TrainingPlan.validateEfficientPatch(patchSizeSpinner.getValue());
         }
-        return new TrainingRequest.Options(
-                deviceChoice.getValue(), epochsSpinner.getValue(), batchSpinner.getValue(), learningRate,
-                patchSizeSpinner.getValue(), strideSpinner.getValue(), mppSpinner.getValue(),
-                splitKey.isEmpty() ? validationSpinner.getValue() / 100.0 : 0.0,
-                maxPatchesSpinner.getValue(), seedSpinner.getValue(), 0.01, 10,
-                splitKey, ignoreUnlabelled(), samplingChoice.getValue(),
-                balanced ? minFractionSpinner.getValue() : 0.0,
-                samplesSpinner.getValue(), augmentationChoice.getValue(), jitterSpinner.getValue(),
-                optimizerChoice.getValue(), weightDecay, schedulerChoice.getValue(),
-                monitorChoice.getValue(), workersSpinner.getValue(), margin,
-                groupKeyField.getText().trim(), includePredictionsCheck.isSelected());
+        return new Options(
+                new Options.Run(deviceChoice.getValue(), epochsSpinner.getValue(), batchSpinner.getValue(),
+                        seedSpinner.getValue(), workersSpinner.getValue(), 10),
+                new Options.Patches(patchSizeSpinner.getValue(), strideSpinner.getValue(), mppSpinner.getValue(), margin),
+                new Options.Validation(splitKey.isEmpty() ? validationSpinner.getValue() / 100.0 : 0.0,
+                        splitKey, groupKeyField.getText().trim()),
+                new Options.Labels(ignoreUnlabelled(), includePredictionsCheck.isSelected()),
+                new Options.Sampling(samplingChoice.getValue(), maxPatchesSpinner.getValue(), 0.01,
+                        balanced ? minFractionSpinner.getValue() : 0.0, samplesSpinner.getValue()),
+                new Options.Augmentation(augmentationChoice.getValue(), jitterSpinner.getValue()),
+                new Options.Optimization(optimizerChoice.getValue(), learningRate, weightDecay,
+                        schedulerChoice.getValue(), monitorChoice.getValue()));
     }
 
     private static double parseNumber(TextField field, boolean allowZero, String errorKey) {
@@ -632,7 +626,7 @@ public class TrainingController {
         @Override
         protected TrainingResponse call() throws Exception {
             try {
-                request = buildTrainingRequest(settings, message -> {
+                request = TrainingProject.export(settings, message -> {
                     if (stopping) throw new CancellationException();
                     updateMessage(message);
                 });

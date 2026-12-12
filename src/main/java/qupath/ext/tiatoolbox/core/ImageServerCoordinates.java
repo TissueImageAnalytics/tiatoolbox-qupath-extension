@@ -10,6 +10,7 @@ import qupath.lib.images.servers.CroppedImageServer;
 import qupath.lib.images.servers.ImageServer;
 
 import java.awt.image.BufferedImage;
+import java.nio.file.Path;
 
 /** Coordinate helpers for translating between QuPath display and source-slide coordinates. */
 public final class ImageServerCoordinates {
@@ -17,6 +18,17 @@ public final class ImageServerCoordinates {
     private static final Logger logger = LoggerFactory.getLogger(ImageServerCoordinates.class);
 
     private ImageServerCoordinates() {}
+
+    /** Source file that the Python reader can reopen, or null for non-file images. */
+    public static Path sourcePath(ImageServer<?> server) {
+        var uri = server.getURIs().stream().findFirst().orElse(null);
+        if (uri == null) return null;
+        try {
+            return Path.of(uri);
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
 
     /**
      * Returns the full-slide coordinate of QuPath's displayed image origin.

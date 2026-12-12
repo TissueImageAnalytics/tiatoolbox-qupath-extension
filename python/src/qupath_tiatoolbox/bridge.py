@@ -64,13 +64,7 @@ class TIATask:
                 raise CancelledError("Inference cancelled.")
             _safe_call(listener, "onStatus", message)
 
-        stop_heartbeat = threading.Event()
-        heartbeat = threading.Thread(
-            target=_heartbeat_loop,
-            args=(listener, stop_heartbeat),
-            daemon=True,
-        )
-        heartbeat.start()
+        stop_heartbeat = _start_heartbeat(listener)
 
         try:
             report(f"Loading {artifact_path or model}…")
@@ -108,13 +102,7 @@ class TIATask:
             return _err(f"invalid request JSON: {exc}")
 
         self._training_cancel.clear()
-        stop_heartbeat = threading.Event()
-        heartbeat = threading.Thread(
-            target=_heartbeat_loop,
-            args=(listener, stop_heartbeat),
-            daemon=True,
-        )
-        heartbeat.start()
+        stop_heartbeat = _start_heartbeat(listener)
         try:
             # A stop can arrive over a second Py4J connection before this call
             # starts. Ask the job owner after resetting the shared event.
@@ -148,6 +136,12 @@ class TIATask:
         """Signal the main thread to stop the ClientServer and exit."""
         logger.info("shutdown() called by Java client")
         self._shutdown.set()
+
+
+def _start_heartbeat(listener: Any) -> threading.Event:
+    stop = threading.Event()
+    threading.Thread(target=_heartbeat_loop, args=(listener, stop), daemon=True).start()
+    return stop
 
 
 def _heartbeat_loop(listener: Any, stop: threading.Event) -> None:

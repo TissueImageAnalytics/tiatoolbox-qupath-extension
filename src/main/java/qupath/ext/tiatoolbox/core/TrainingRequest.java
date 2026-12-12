@@ -65,14 +65,38 @@ public record TrainingRequest(
             String group_metadata_key,
             boolean include_predictions
     ) {
-        /** Keep the original signature and training behaviour for existing scripts. */
+        public record Run(String device, int epochs, int batchSize, int seed, int workers, int logEveryNSteps) {}
+        public record Patches(int size, int stride, double mpp, int inferenceMargin) {}
+        public record Validation(double fraction, String splitKey, String groupKey) {}
+        public record Labels(boolean ignoreUnlabelled, boolean includePredictions) {}
+        public record Sampling(String mode, int maxPerClassSlide, double minMaskRatio,
+                               double minFraction, int samplesPerEpoch) {}
+        public record Augmentation(String mode, int jitter) {}
+        public record Optimization(String optimizer, double learningRate, double weightDecay,
+                                   String scheduler, String monitor) {}
+
+        /** Group related choices at the call site while keeping the flat JSON and script constructors. */
+        public Options(Run run, Patches patches, Validation validation, Labels labels, Sampling sampling,
+                       Augmentation augmentation, Optimization optimization) {
+            this(run.device, run.epochs, run.batchSize, optimization.learningRate,
+                    patches.size, patches.stride, patches.mpp, validation.fraction,
+                    sampling.maxPerClassSlide, run.seed, sampling.minMaskRatio, run.logEveryNSteps,
+                    validation.splitKey, labels.ignoreUnlabelled, sampling.mode,
+                    sampling.minFraction, sampling.samplesPerEpoch, augmentation.mode, augmentation.jitter,
+                    optimization.optimizer, optimization.weightDecay, optimization.scheduler, optimization.monitor,
+                    run.workers, patches.inferenceMargin, validation.groupKey, labels.includePredictions);
+        }
+
+        /** Original script signature with the current defaults for omitted settings. */
         public Options(String device, int epochs, int batchSize, double learningRate,
                        int patchSize, int stride, double mpp, double validationFraction,
                        int maxPatchesPerClassSlide, int seed, double minMaskRatio, int logEveryNSteps) {
-            this(device, epochs, batchSize, learningRate, patchSize, stride, mpp, validationFraction,
-                    maxPatchesPerClassSlide, seed, minMaskRatio, logEveryNSteps,
-                    "", false, "capped", 0.0, 384, "none", 0, "adam", 0.0, "none", "loss", 4, 0,
-                    "", false);
+            this(new Run(device, epochs, batchSize, seed, 4, logEveryNSteps),
+                    new Patches(patchSize, stride, mpp, 0),
+                    new Validation(validationFraction, "", ""), new Labels(false, false),
+                    new Sampling("capped", maxPatchesPerClassSlide, minMaskRatio, 0.0, 384),
+                    new Augmentation("light", 0),
+                    new Optimization("adam", learningRate, 0.0, "none", "loss"));
         }
     }
 }

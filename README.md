@@ -65,8 +65,9 @@ checks that training and inference both load.
    A calibration set only in QuPath is unavailable when Python reopens a slide.
 2. Open **Extensions → TIAToolbox → Train model…**. Choose **Patch classification**
    for a single label per patch, or **Semantic segmentation** for a pixel mask.
-3. Select the classes and architecture. Set the resolution in microns per pixel,
-   patch size and training stride. Stride follows patch size until edited.
+3. Select the classes and architecture. Both tasks start with **256 × 256 px**
+   patches at **0.5 µm/px** and **10 epochs**. The training stride starts at
+   **256 px** and follows the patch size until edited.
    A smaller stride samples overlapping patches. Review the class IDs, sampling
    and validation settings below. Use a different run name for each experiment.
 4. Click **Review data…** to sample the saved annotations. Check the training
@@ -80,6 +81,12 @@ checks that training and inference both load.
 
 Both **Train model…** buttons open the same window. Closing it hides the
 window while a job is running. Reopen it to see progress or cancel the job.
+
+For a quick workflow check, set **Epochs** to 1. For a small dataset, use
+the sampled patch count and batch size to judge how much training each
+epoch provides. With 16 training patches and a batch size of 8, ten epochs
+give just 20 updates. With **Balance classes**, use the number of draws per
+epoch in place of the patch count.
 
 #### Follow training and review results
 
@@ -155,7 +162,9 @@ Unclassified annotations do not erase overlapping selected annotations.
 
 #### Augmentation and optimisation
 
-**Light** applies TIAToolbox's paired training augmentation. **Patch jitter**
+**Light** augmentation is on by default for both tasks. It flips and rotates
+training patches together with their masks and makes small changes to image
+brightness, contrast or gamma. Choose **None** to turn it off. **Patch jitter**
 shifts training patches by up to the chosen number of pixels at the training
 resolution. Eligibility is computed before jitter. Validation stays on the
 original grid without augmentation. If jitter moves every sampled target off
@@ -400,24 +409,25 @@ hosting a `TIATask` entry point, the JVM is the client.
 └───────────────────────────────────┘         └────────────────────────┘
 ```
 
-The UI and Groovy scripting go through a single code path:
-`TIAToolbox.run(imageData, listener)`. `TIAToolbox` owns a process-wide
-`BridgeManager`. The first call spawns the Python sidecar.
-Subsequent calls (including across Groovy scripts and batch images) reuse
-it. The sidecar is restarted only if the
-configured Python interpreter changes, and is shut down via a JVM hook on
-QuPath exit.
+The dialogs and Groovy scripts share a process-wide `BridgeManager`.
+The first call starts the Python sidecar. Training and inference reuse it
+until the interpreter changes, the runtime is reinstalled or QuPath exits.
 
-For training, `TIAToolbox.train(request, listener)` uses this same bridge.
-The sidecar converts project GeoJSON to annotation stores, samples labelled
+When `TIAToolbox.train(request, listener)` runs, the sidecar converts
+project GeoJSON to annotation stores, samples labelled
 patches, then calls `listener.confirmTraining(previewJson)`. The default
 implementation accepts the sample for unattended scripts. Returning false
 stops before fitting. After approval the prepared dataset goes directly to
 the TIAToolbox trainer with a `ModelExport`.
 
-For inference, the sidecar invokes the matching TIAToolbox engine with
-`output_type="qupath"`, which writes a GeoJSON output file. Java reads that file
-and tags imported objects with `tiatoolbox.model` and `tiatoolbox.run` in
+When two area annotations cover the same pixel, TIAToolbox gives the smaller
+area priority. It breaks equal-area ties by annotation key. The extension uses
+QuPath object IDs for these keys, with a position suffix to distinguish repeated
+or missing IDs. This keeps mask targets consistent across imports of the same data.
+
+For inference, the sidecar runs the matching TIAToolbox engine and exports
+predictions as GeoJSON. Java reads the file and tags imported objects
+with `tiatoolbox.model` and `tiatoolbox.run` in
 QuPath object metadata. Use `InferenceTarget.forProject(gui, project, entry)`
 as in the batch script to check open viewers and save the results.
 
@@ -451,9 +461,13 @@ as in the batch script to check open viewers and save the results.
 │   │       ├── RuntimeInstallController.java
 │   │       ├── TIACommand.java
 │   │       ├── TIAController.java
+│   │       ├── InferenceTarget.java          # current image and project batch imports
 │   │       ├── TrainingCommand.java
 │   │       ├── TrainingController.java
+│   │       ├── TrainingProject.java          # class scan and annotation export
 │   │       ├── TrainingPlan.java             # class mapping and split validation
+│   │       ├── TrainingPreview.java          # sampled data review
+│   │       ├── TrainingHistory.java          # live and saved epoch metrics
 │   │       ├── TrainedModelInfo.java
 │   │       ├── TIAPrefs.java
 │   │       └── ModelInfo.java
@@ -481,13 +495,25 @@ as in the batch script to check open viewers and save the results.
 
 ### Wire protocol
 
-The Java side sends a JSON request to the Python sidecar and receives a JSON
-response. The contract is defined by
+The Java side sends JSON requests to the Python sidecar over Py4J.
+
+**Training** uses
+[`TrainingRequest`](src/main/java/qupath/ext/tiatoolbox/core/TrainingRequest.java)
+and [`TrainingResponse`](src/main/java/qupath/ext/tiatoolbox/core/TrainingResponse.java).
+The dialog groups related settings when constructing `TrainingRequest.Options`.
+Scripts can still use the existing constructors and the JSON options remain flat.
+The short constructor also defaults to Light. To disable augmentation in a
+script, use `new Options.Augmentation("none", 0)` with the grouped constructor
+or set `"augmentation": "none"` in the JSON options.
+The response contains the model location, sample counts and selected checkpoint
+summary. Both live and reopened results read epoch metrics from `history.json`
+and the checkpoint summary from `training_config.json` in the run folder.
+
+**Inference** uses
 [`InferenceRequest.java`](src/main/java/qupath/ext/tiatoolbox/core/InferenceRequest.java)
 and
 [`InferenceResponse.java`](src/main/java/qupath/ext/tiatoolbox/core/InferenceResponse.java)
-on the Java side, and consumed by `runners.run_engine` on the Python side.
-Both sides share one open Py4J connection across calls.
+on the Java side and `runners.run_engine` on the Python side.
 For trained models, `artifact_path` points to the run directory or YAML file.
 The sidecar calls `load_trained_model` and selects the engine from the exported
 IO configuration. The `engine`, `model` and `classes` fields are optional in this case.
@@ -511,17 +537,14 @@ IO configuration. The `engine`, `model` and `classes` fields are optional in thi
 { "status": "error", "message": "...", "trace": "..." }
 ```
 
-While inference is running, the sidecar invokes two callbacks on the
-Java-side `ProgressListener` over the same Py4J connection:
+Training and inference both report progress through the Java `ProgressListener`.
 
-- `onStatus(String)` — at significant transitions (model load, tiling,
-  postprocessing, GeoJSON write).
-- `onHeartbeat(int elapsedSeconds)` — roughly every two seconds with the
-elapsed running time
+- `onStatus(String)` reports milestones such as sampling, completed epochs
+  and GeoJSON export.
+- `onHeartbeat(int elapsedSeconds)` reports elapsed time roughly every two seconds.
 
-For batch runs, the Java side iterates `BatchEntry`s sequentially and reuses
-the same connection (one request per image, with `save_dir` parameterised
-per call).
+For batch runs, Java processes one `InferenceTarget` at a time with a separate
+`save_dir` per image.
 
 ## Current limitations
 

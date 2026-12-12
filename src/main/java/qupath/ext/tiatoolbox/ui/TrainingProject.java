@@ -13,7 +13,6 @@ import qupath.lib.projects.ProjectImageEntry;
 import qupath.lib.roi.interfaces.ROI;
 
 import java.awt.image.BufferedImage;
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -123,7 +122,7 @@ final class TrainingProject {
                 if (objects.isEmpty()) {
                     continue;
                 }
-                var wsiPath = filePathOf(imageData);
+                var wsiPath = ImageServerCoordinates.sourcePath(imageData.getServer());
                 if (wsiPath == null) {
                     logger.warn("Skipping {} because it has no local file path", entry.getImageName());
                     continue;
@@ -228,12 +227,6 @@ final class TrainingProject {
                     .append(" more");
         }
         return sb.toString();
-    }
-
-    private static Path filePathOf(ImageData<BufferedImage> imageData) {
-        URI uri = imageData.getServer().getURIs().stream().findFirst().orElse(null);
-        if (uri == null) return null;
-        try { return Path.of(uri); } catch (Exception e) { return null; }
     }
 
     private static String safeName(String name) {
