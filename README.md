@@ -500,6 +500,32 @@ uv pip install --python build/test-runtime/.venv --group python/pyproject.toml:t
 uv run --project build/test-runtime --no-sync python -I -X utf8 -m pytest python
 ```
 
+### Publishing a release
+
+The [release workflow](.github/workflows/release.yml) runs when a maintainer
+pushes a version tag to the extension repository. Before tagging, configure
+the repository's Actions secret `CATALOG_TOKEN` with a fine-grained token for
+[`TissueImageAnalytics/qupath-catalog`](https://github.com/TissueImageAnalytics/qupath-catalog).
+Grant **Contents** read and write access and make sure the token owner can
+push to the catalog's default branch.
+
+1. Set the extension version in `build.gradle.kts`, both `pyproject.toml`
+   files and `python/src/qupath_tiatoolbox/__init__.py`. Check
+   `extension.qupath.version` and `extension.description` in
+   [strings.properties](src/main/resources/qupath/ext/tiatoolbox/ui/strings.properties).
+   These supply the minimum supported QuPath version and catalog description.
+2. Merge the reviewed changes into `main` and check out the intended release
+   commit. For example, to release 0.7.0, run `git tag v0.7.0` followed by
+   `git push origin v0.7.0`.
+3. Check the **release** run in GitHub Actions. It checks the tag and secret,
+   runs the Java and Python suites, publishes the tested JAR with generated
+   release notes, then verifies the uploaded asset and updates the catalog.
+
+If publication succeeds but the catalog update fails, fix the reported issue
+and use **Re-run failed jobs** in Actions. The catalog job can run independently
+and leaves matching entries alone. A conflicting entry requires manual review.
+Keep the published release and tag in place.
+
 ### Architecture
 
 The project has two halves: a Java extension that runs inside QuPath, and a

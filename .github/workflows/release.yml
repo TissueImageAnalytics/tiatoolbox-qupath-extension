@@ -1,90 +1,90 @@
 name: release
 
-# Push a tag like v0.7.0 and this workflow:
-#   1. builds the extension jar,
-#   2. creates a GitHub release for the tag with the jar attached,
-#   3. adds that release to the QuPath catalog (TissueImageAnalytics/qupath-catalog),
-# so QuPath users see the new version under Extensions -> Manage extensions.
-#
-# One-time setup: add a repository secret CATALOG_TOKEN, a token that can push
-# to TissueImageAnalytics/qupath-catalog (fine-grained PAT, "Contents: Read and write").
-
 on:
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  TAG: ${{ github.ref_name }}
 
 jobs:
-  release:
+  preflight:
+    if: github.repository == 'TissueImageAnalytics/tiatoolbox-qupath-extension' && !github.event.deleted
     runs-on: ubuntu-latest
-    env:
-      TAG: ${{ github.ref_name }}
+    outputs:
+      jar: ${{ steps.version.outputs.jar }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-
-      - uses: gradle/actions/setup-gradle@v4
-
-      - name: Check the tag matches the version in build.gradle.kts
+      - name: Check catalog credentials are configured
+        env:
+          HAS_TOKEN: ${{ secrets.CATALOG_TOKEN != '' }}
         run: |
-          VERSION=$(grep -m1 -E '^\s*version = "' build.gradle.kts | sed -E 's/.*"(.*)".*/\1/')
-          echo "build.gradle.kts version: $VERSION, tag: $TAG"
-          if [ "v$VERSION" != "$TAG" ]; then
-            echo "::error::Tag $TAG does not match version $VERSION in build.gradle.kts"
+          if [[ "$HAS_TOKEN" != true ]]; then
+            echo "::error::Set CATALOG_TOKEN with Contents write access to TissueImageAnalytics/qupath-catalog."
             exit 1
           fi
-          echo "JAR=qupath-extension-tiatoolbox-$VERSION.jar" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check the tag matches the extension version
+        id: version
+        run: |
+          version=$(sed -nE 's/^[[:space:]]*version = "([^"]+)".*/\1/p' build.gradle.kts)
+          if [[ -z "$version" || "$TAG" != "v$version" ]]; then
+            echo "::error::Tag $TAG does not match extension version $version"
+            exit 1
+          fi
+          echo "jar=qupath-extension-tiatoolbox-$version.jar" >> "$GITHUB_OUTPUT"
 
-      - name: Test and build the jar
-        run: ./gradlew test jar --no-daemon
+  tests:
+    needs: preflight
+    uses: ./.github/workflows/tests.yml
+    with:
+      release_jar: ${{ needs.preflight.outputs.jar }}
 
-      - name: Create the GitHub release with the jar
+  publish:
+    needs: [preflight, tests]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-jar
+      - name: Publish the tested JAR
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          JAR: ${{ needs.preflight.outputs.jar }}
         run: |
-          gh release create "$TAG" "build/libs/$JAR" \
-            --title "$TAG" --generate-notes
+          test -s "$JAR"
+          if gh release view "$TAG" --json url; then
+            echo "Release already exists. The catalog job will check the published JAR."
+          else
+            gh release create "$TAG" "$JAR" --verify-tag --title "$TAG" --generate-notes
+          fi
 
-      - name: Check out the catalog
-        uses: actions/checkout@v4
+  # A failed catalog push can be retried independently of publishing.
+  catalog:
+    needs: [preflight, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
         with:
           repository: TissueImageAnalytics/qupath-catalog
           token: ${{ secrets.CATALOG_TOKEN }}
           path: catalog
-
-      - name: Add this release to catalog.json
+      - name: Verify the published asset and update catalog.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JAR: ${{ needs.preflight.outputs.jar }}
         run: |
-          python3 - <<'PY'
-          import json, os
-          tag, jar = os.environ["TAG"], os.environ["JAR"]
-          repo = os.environ["GITHUB_REPOSITORY"]
-          path = "catalog/catalog.json"
-          with open(path) as f:
-              catalog = json.load(f)
-          ext = next(e for e in catalog["extensions"]
-                     if e["homepage"].rstrip("/").endswith(repo))
-          if any(r["name"] == tag for r in ext["releases"]):
-              print(f"{tag} already in catalog, nothing to do")
-          else:
-              # Keep the QuPath version range of the newest existing release.
-              vr = ext["releases"][0]["version_range"] if ext["releases"] else {"min": "v0.7.0"}
-              ext["releases"].insert(0, {
-                  "name": tag,
-                  "main_url": f"https://github.com/{repo}/releases/download/{tag}/{jar}",
-                  "version_range": vr,
-              })
-              with open(path, "w") as f:
-                  json.dump(catalog, f, indent=2, ensure_ascii=False)
-                  f.write("\n")
-              print(f"Added {tag} to catalog")
-          PY
-
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" | python3 .github/scripts/update_catalog.py
       - name: Push the catalog update
         working-directory: catalog
         run: |

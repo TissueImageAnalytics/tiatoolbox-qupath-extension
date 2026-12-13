@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+    inputs:
+      release_jar:
+        description: Exact JAR filename to pass to the release job
+        type: string
+        default: ""
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -20,6 +26,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Test catalog updates
+        run: python -m unittest discover -s ../.github/scripts
       - run: python -m pip install uv==0.11.15
       - name: Check runtime dependencies at the supported platform targets
         env:
@@ -59,3 +67,11 @@ jobs:
           path: build/generated/runtime
           key: uv-binaries-${{ hashFiles('build.gradle.kts') }}
       - run: ./gradlew test jar --no-daemon
+      - uses: actions/upload-artifact@v7
+        if: inputs.release_jar != ''
+        with:
+          name: release-jar
+          path: build/libs/${{ inputs.release_jar }}
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
