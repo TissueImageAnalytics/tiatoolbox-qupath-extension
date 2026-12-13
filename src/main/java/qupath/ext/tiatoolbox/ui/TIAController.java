@@ -24,6 +24,7 @@ import javafx.scene.control.SpinnerValueFactory;
 import javafx.scene.control.TextField;
 import javafx.scene.input.KeyEvent;
 import javafx.scene.layout.HBox;
+import javafx.scene.layout.VBox;
 import javafx.stage.DirectoryChooser;
 import javafx.util.StringConverter;
 import org.slf4j.Logger;
@@ -69,7 +70,12 @@ public class TIAController {
     @FXML private Button trainModelButton;
     @FXML private CheckBox autoMaskCheckBox;
     @FXML private RadioButton scopeCurrent;
+    @FXML private RadioButton scopeSelected;
     @FXML private RadioButton scopeProject;
+    @FXML private VBox regionOptions;
+    @FXML private Spinner<Double> minArea;
+    @FXML private Spinner<Double> minHole;
+    @FXML private CheckBox mergeRegions;
     @FXML private Label modelDescription;
     @FXML private Label statusLabel;
     @FXML private ProgressBar progressBar;
@@ -99,6 +105,13 @@ public class TIAController {
 
     @FXML
     private void initialize() {
+        TrainingNumber.decimal(minArea, "ui.region.area", 0, 1e12, 0, 10);
+        TrainingNumber.decimal(minHole, "ui.region.holes", 0, 1e12, 0, 10);
+        regionOptions.managedProperty().bind(regionOptions.visibleProperty());
+        regionOptions.visibleProperty().addListener((obs, old, visible) -> {
+            if (regionOptions.getScene() != null && regionOptions.getScene().getWindow() != null)
+                regionOptions.getScene().getWindow().sizeToScene();
+        });
         installModelFilter();
         modelChoice.getSelectionModel().selectedItemProperty().addListener((obs, old, sel) ->
                 updateModelDescription());
@@ -378,17 +391,29 @@ public class TIAController {
             }
         }
         var runLabel = useArtifact ? selectedArtifactLabel() : model.name();
-        var batch = resolveScope(runLabel);
+        var builder = TIAToolbox.builder()
+                .device(deviceChoice.getValue())
+                .batchSize(batchSpinner.getValue())
+                .autoGetMask(autoMaskCheckBox.isSelected());
+        boolean semantic = info == null ? "semantic_segmentor".equals(model.engine())
+                : "training.task.semantic-segmentation".equals(info.taskKey());
+        if (semantic) {
+            try {
+                TrainingNumber.commit(minArea);
+                TrainingNumber.commit(minHole);
+                builder.segmentationRegions(minArea.getValue(), minHole.getValue(), mergeRegions.isSelected());
+            } catch (IllegalArgumentException e) {
+                Dialogs.showErrorMessage(RES.getString("title"), e.getMessage());
+                return;
+            }
+        }
+        var batch = resolveScope(runLabel, builder);
         if (batch == null || batch.isEmpty()) {
             return;
         }
 
         if (scopeProject.isSelected() && !confirmBatch(batch, runLabel, info, model)) return;
 
-        var builder = TIAToolbox.builder()
-                .device(deviceChoice.getValue())
-                .batchSize(batchSpinner.getValue())
-                .autoGetMask(autoMaskCheckBox.isSelected());
         if (useArtifact) {
             builder.artifactPath(artifactPath.toString());
         } else {
@@ -445,12 +470,22 @@ public class TIAController {
      * and returns {@code null} on a misconfigured scope (no image / no project)
      * so the caller can bail without running.
      */
-    private List<InferenceTarget> resolveScope(String model) {
-        if (scopeCurrent.isSelected()) {
+    private List<InferenceTarget> resolveScope(String model, TIAToolbox.Builder builder) {
+        if (!scopeProject.isSelected()) {
             var imageData = qupath.getViewer().getImageData();
             if (imageData == null) {
                 Dialogs.showErrorMessage(RES.getString("title"), RES.getString("error.no-image"));
                 return null;
+            }
+            if (scopeSelected.isSelected()) {
+                try {
+                    builder.selectedAnnotations(imageData.getHierarchy().getSelectionModel().getSelectedObjects());
+                } catch (IllegalArgumentException e) {
+                    Dialogs.showErrorMessage(RES.getString("title"), e.getMessage());
+                    return null;
+                }
+                // A partial run must not offer to erase a previous whole-slide result.
+                return List.of(InferenceTarget.current(qupath, imageData, List.of()));
             }
             var runs = InferenceTarget.previousRuns(imageData, model);
             if (runs.isEmpty()) return List.of(InferenceTarget.current(qupath, imageData, List.of()));
@@ -508,7 +543,6 @@ public class TIAController {
         }
 
         void stop() {
-            // Let the active Python call finish, then discard its uncommitted predictions.
             stopping = true;
             updateMessage(RES.getString("ui.status.cancelling"));
         }
@@ -630,10 +664,12 @@ public class TIAController {
             return;
         }
         var model = modelChoice == null ? null : modelChoice.getSelectionModel().getSelectedItem();
+        regionOptions.setVisible(model != null && "semantic_segmentor".equals(model.engine()));
         modelDescription.setText(model == null ? "" : model.description());
     }
 
     private String artifactDescription() {
+        regionOptions.setVisible(false);
         var text = artifactField.getText() == null ? "" : artifactField.getText().trim();
         if (text.isBlank()) {
             return RES.getString("ui.artifact.description.empty");
@@ -646,6 +682,7 @@ public class TIAController {
 
         try {
             var info = TrainedModelInfo.read(path);
+            regionOptions.setVisible("training.task.semantic-segmentation".equals(info.taskKey()));
             return MessageFormat.format(RES.getString("ui.artifact.description"),
                     info.architecture(), RES.getString(info.taskKey()), info.classes(),
                     info.patch(), info.stride(), info.resolution());

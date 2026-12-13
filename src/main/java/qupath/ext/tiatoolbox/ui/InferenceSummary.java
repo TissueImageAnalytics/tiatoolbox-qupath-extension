@@ -12,6 +12,8 @@ final class InferenceSummary {
     private long added;
     private long repaired;
     private long skipped;
+    private long filtered;
+    private long filled;
     private long clipped;
     private long outside;
     private int failed;
@@ -24,6 +26,8 @@ final class InferenceSummary {
         if (predictions.geometry() != null) {
             repaired += predictions.geometry().repaired();
             skipped += predictions.geometry().dropped();
+            filtered += predictions.geometry().filtered();
+            filled += predictions.geometry().filled();
         }
     }
 
@@ -36,6 +40,8 @@ final class InferenceSummary {
         var text = new StringBuilder(MessageFormat.format(RES.getString("ui.summary.added"), added));
         append(text, "repaired", repaired);
         append(text, "skipped", skipped);
+        append(text, "filtered", filtered);
+        append(text, "filled", filled);
         append(text, "clipped", clipped);
         append(text, "outside", outside);
         if (failed > 0) {

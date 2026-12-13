@@ -3,6 +3,7 @@
 import json
 from concurrent.futures import CancelledError
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -25,7 +26,7 @@ from tiatoolbox.models.training.checkpoint import save_model_weights
 
 from qupath_tiatoolbox import runners
 from qupath_tiatoolbox.compact_unet import CompactUNet
-from qupath_tiatoolbox.semantic import _write_regions
+from qupath_tiatoolbox.semantic import _merged_rows, _write_labels, _write_regions
 
 
 def test_bundled_models_match_the_runtime_registry():
@@ -153,6 +154,72 @@ def test_exported_model_produces_labelled_geojson(tmp_path, architecture):
     assert {f["properties"]["classification"]["name"] for f in features} == {
         "First tissue" if foreground_zero else "Trained tissue"
     }
+    if architecture != "patch":
+        dest = tmp_path / "selected"
+        statuses.clear()
+        result = runners.run_engine(
+            artifact_path=str(path), wsi_path=str(wsi), save_dir=str(dest), auto_get_mask=False,
+            native_export=True, selection=box(76, 76, 90, 90).wkt, on_status=statuses.append,
+        )
+        size = 48 if foreground_zero else 64
+        raster = result["raster"]
+        label = 0 if foreground_zero else 1
+        assert raster["classes"] == {label: classes[label]}
+        assert (raster["x"], raster["y"], raster["width"], raster["height"]) == (size,) * 4
+        assert (dest / "labels.bin").read_bytes() == bytes([label]) * (size * size)
+        assert any("batch 1 of 1" in message for message in statuses)
+
+
+def test_selection_checks_output_tiles_not_context_or_boundary_touch():
+    outputs = np.array([[x, 0, x + 4, 4] for x in (0, 4, 8, 12)])
+    inputs = outputs + [-1, -1, 1, 1]
+    dataset = SimpleNamespace(inputs=inputs, outputs=outputs)
+    runners._select_tiles(dataset, (2, 3), box(8, 0, 32, 12).difference(box(16, 0, 24, 12)))
+    np.testing.assert_array_equal(dataset.inputs, inputs[[1, 3]])
+    np.testing.assert_array_equal(dataset.outputs, outputs[[1, 3]])
+    with pytest.raises(ValueError, match="No prediction tiles"):
+        runners._select_tiles(dataset, (2, 3), box(32, 0, 40, 12))
+
+
+def test_rolling_average_matches_full_map_with_gaps_and_clipped_edges(tmp_path):
+    sums = np.zeros((14, 9, 2), dtype=np.float32)
+    counts = np.zeros((14, 9, 1), dtype=np.uint32)
+    predictions = []
+    rng = np.random.default_rng(7)
+    for x, y in [(0, 0), (2, 0), (6, 0), (0, 2), (3, 2), (6, 11)]:
+        tile = rng.random((4, 4, 2), dtype=np.float32)
+        predictions.append(((x + 3, y + 7, x + 7, y + 11), tile))
+        view = sums[y:y + 4, x:x + 4]
+        view += tile[:view.shape[0], :view.shape[1]]
+        counts[y:y + 4, x:x + 4] += 1
+    expected = sums / np.maximum(counts, 1).astype(np.float32)
+    blocks = list(_merged_rows(predictions, 3, 7, 9, 14))
+    np.testing.assert_array_equal(np.concatenate(blocks), expected)
+    path = tmp_path / "map"
+
+    def postproc(values):
+        return np.argmax(values, axis=-1) * 400
+
+    meta = _write_labels(path, iter(blocks), postproc, {0: "Ignore", 400: "Test"}, 0,
+                         (2, 3), (3, 7), lambda _: None)
+    assert meta["classes"] == {400: "Test"} and meta["bytes"] == 2
+    labels = np.where(counts[..., 0], postproc(expected), 65535)
+    np.testing.assert_array_equal(np.fromfile(path, dtype=">u2").reshape(14, 9), labels)
+
+
+def test_cancellation_between_batches(monkeypatch):
+    class Loader(list):
+        dataset = None
+
+    def report(message):
+        if "batch 2" in message:
+            raise CancelledError
+
+    monkeypatch.setattr(runners.time, "monotonic", iter([1, 2]).__next__)
+    batches = iter(runners._InferenceBatches(Loader([1, 2, 3]), report))
+    assert next(batches) == 1
+    with pytest.raises(CancelledError):
+        next(batches)
 
 
 def test_export_counts_repairs_and_drops_per_feature(tmp_path):

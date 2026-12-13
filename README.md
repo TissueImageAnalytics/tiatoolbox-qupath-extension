@@ -276,18 +276,33 @@ Models from that runtime can be opened directly. Models from the earlier
      or select a specific run to replace. Replacement also removes any edits
      to those tagged objects. Cancelled, failed or empty predictions leave the
      old run intact. Save the image to keep your changes.
+   - **Selected annotations** runs on the union of the selected areas in the
+     active image. Select one or more area annotations on the first image plane.
+     Only tiles whose output overlaps the selection are processed. The network
+     can use surrounding pixels for context. Results are clipped to the outlines
+     and exclude holes. The automatic tissue mask still applies if enabled.
+     This scope always keeps earlier predictions.
    - **All project images** — saves predictions to each project entry in turn.
      Save open images first. The batch uses the open viewer's hierarchy and
      skips entries with unsaved edits or conflicting views. Batches always
      append predictions. Repeating a batch can create duplicates.
-5. Click **Run**. For project runs, check the image count before confirming.
+5. For semantic segmentation, optionally set **Min region** to discard small
+   connected regions after clipping. **Min hole** fills smaller enclosed gaps
+   while preserving retained objects, mask boundaries and excluded areas.
+   Both limits use µm² and require a calibrated image when greater than zero.
+   The defaults keep all regions and holes. **Combine regions of the same class**
+   creates one multipart annotation per class, useful when individual islands
+   would be hard to manage. It does not reduce the complexity of the outlines.
+6. Click **Run**. For project runs, check the image count before confirming.
    For a trained model with a known resolution and calibrated project images,
    the dialog estimates tiles from the saved image sizes and prediction stride.
    A tissue mask can reduce the number processed.
 
-**Cancel** stops queued work and discards pending imports. Predictions already
-added remain in place. A model call or contour tracing can take time to finish
-before cancellation takes effect.
+**Cancel** stops queued work and discards pending imports. Completed images
+remain in place. Inference checks for cancellation between batches and during
+export. If Python stays blocked for five seconds after a stop request, the
+extension stops its inference process and restarts it on the next run. QuPath
+may need to finish a geometry operation or an import already in progress.
 
 The first run of a pretrained model downloads its weights from Hugging Face.
 Predicted classes are added to the project's class list, so you can recolour
@@ -296,22 +311,24 @@ or hide them.
 #### Interpreting the results
 
 Try one representative image before a large segmentation batch. A fragmented
-mask can produce thousands of contours. The status line shows the current
-phase, elapsed time and progress while checking those regions.
+mask can produce thousands of contours. The status line reports progress through
+prediction batches, tracing each class and saving annotations.
 
 Trained Efficient U-Net models now use TIAToolbox's native decision rule.
 Earlier builds applied an extra confidence threshold and smoothed the mask,
 so rerunning the same model can change its output. Automatic tissue masking
 remains a separate option.
 
-- **Repaired** and **skipped during export** describe the extension's geometry
-  checks after TIAToolbox traces contours. The extension repairs invalid polygons
-  where possible and excludes unusable shapes and fragments smaller than four
-  square pixels in the original image coordinates.
-- **Clipped** counts imported objects trimmed to the displayed image.
-  **Outside** counts objects with no visible geometry. Clipping happens in
-  QuPath, leaving the exported coordinates on disk unchanged. Measurements
-  supplied by a model retain their original values.
+- QuPath now traces complete semantic regions along pixel edges. Areas and counts
+  can differ from the previous contour exporter, especially for small regions.
+  The summary reports regions below the minimum area and holes filled separately.
+- **Clipped** counts predictions trimmed to the image or selection. **Outside**
+  counts predictions entirely outside that area. Measurements supplied by the
+  model retain their original values even when the shape is trimmed.
+- Semantic and selected-area runs save the resulting objects in
+  `predictions.geojson` in original slide coordinates. A temporary label map
+  uses one or two bytes per prediction pixel during semantic export. The
+  extension removes it on completion, failure or cancellation.
 
 ### Scripting
 
@@ -342,6 +359,11 @@ By default whole slides use up to four and smaller images use none, because
 starting them takes longer than they save on a small image. The Python path used is the uv-managed runtime
 installed by the extension, unless overridden with `.pythonExecutable(...)`
 on the builder.
+
+Add `.selectedAnnotations(getSelectedObjects())` before `.build()` to
+restrict a run on the current image. For semantic models,
+`.segmentationRegions(25, 10, true)` discards regions below 25 µm², fills
+eligible holes below 10 µm² and groups the remaining regions by class.
 
 To run a trained classifier or segmentor, pass the run directory or the path
 to `model_config.yaml` using the same builder.
@@ -473,8 +495,10 @@ area priority. It breaks equal-area ties by annotation key. The extension uses
 QuPath object IDs for these keys, with a position suffix to distinguish repeated
 or missing IDs. This keeps mask targets consistent across imports of the same data.
 
-For inference, the sidecar runs the matching TIAToolbox engine and exports
-predictions as GeoJSON. Java reads the file and tags imported objects
+For inference, the sidecar runs the matching TIAToolbox engine. For semantic
+segmentation it averages overlapping probabilities in strips and writes a
+temporary label map. QuPath traces each class across the whole prediction grid.
+Other engines return GeoJSON. Java tags imported objects
 with `tiatoolbox.model` and `tiatoolbox.run` in
 QuPath object metadata. Use `InferenceTarget.forProject(gui, project, entry)`
 as in the batch script to check open viewers and save the results.
@@ -537,7 +561,7 @@ as in the batch script to check open viewers and save the results.
         ├── bridge.py                        # Py4J ClientServer entry point
         ├── compact_unet.py                  # inference-only centre crop
         ├── runners.py                       # engine dispatch
-        ├── semantic.py                      # contour export and geometry checks
+        ├── semantic.py                      # merge overlapping tiles and export semantic labels
         └── training.py                      # sampling, training and model export
 ```
 
@@ -572,7 +596,9 @@ IO configuration. The `engine`, `model` and `classes` fields are optional in thi
   "engine":      "patch_predictor",       // also: "semantic_segmentor", "multi_task_segmentor", "nucleus_detector"
   "model":       "resnet18-kather100k",   // any model accepted by the engine
   "wsi_path":    "/abs/path/to/slide.svs",
-  "save_dir":    "/tmp/tia-{uuid}",       // GeoJSON is written here
+  "save_dir":    "/tmp/tia-{uuid}",       // staging directory for one image
+  "selection":   null,                    // optional WKT geometry in full-slide pixels
+  "native_export": true,                  // semantic models return metadata for labels.bin
   "device":      "auto",                  // "auto" | "cpu" | "cuda" | "mps"
   "batch_size":  8,
   "num_workers": -1,                     // -1: workers only for large images
@@ -583,6 +609,8 @@ IO configuration. The `engine`, `model` and `classes` fields are optional in thi
 
 // response: Python → Java
 { "status": "ok",    "geojson": ["/tmp/tia-{uuid}/0.geojson"] }
+{ "status": "ok",    "geojson": [], "raster": { "width": 128, "height": 128, "bytes": 1,
+  "x": 0, "y": 0, "scale_x": 4, "scale_y": 4, "classes": { "1": "Tumour" } } }
 { "status": "error", "message": "...", "trace": "..." }
 ```
 
@@ -591,13 +619,14 @@ Training and inference both report progress through the Java `ProgressListener`.
 - `onStatus(String)` reports milestones such as sampling, completed epochs
   and GeoJSON export.
 - `onHeartbeat(int elapsedSeconds)` reports elapsed time roughly every two seconds.
+- `isCancelled()` requests a stop when it returns true.
 
 For batch runs, Java processes one `InferenceTarget` at a time with a separate
 `save_dir` per image.
 
 ## Current limitations
 
-- Inference on region of interests is not yet supported.
+- Selected-area inference applies to the current image only.
 - The slide(s) must have a real file path on disk.
 - Only one inference run at a time per QuPath instance.
 

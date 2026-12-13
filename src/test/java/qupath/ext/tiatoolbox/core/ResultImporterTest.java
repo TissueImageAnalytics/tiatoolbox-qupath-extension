@@ -3,6 +3,7 @@ package qupath.ext.tiatoolbox.core;
 import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.locationtech.jts.geom.prep.PreparedGeometryFactory;
 import qupath.lib.images.ImageData;
 import qupath.lib.images.servers.CroppedImageServer;
 import qupath.lib.images.servers.ImageServers;
@@ -195,6 +196,40 @@ class ResultImporterTest {
             assertEquals(16, roi.getArea());
             assertEquals(10, result.objects().get(1).getROI().getLength());
             assertEquals(2, result.objects().getLast().getROI().getNumPoints());
+        }
+    }
+
+    @Test
+    void selectionClipsInDisplayCoordinatesAndExportsInSlideCoordinates(@TempDir Path dir) throws Exception {
+        var file = dir.resolve("test.geojson");
+        var cell = PathObjects.createCellObject(ROIs.createRectangleROI(10, 20, 15, 12),
+                ROIs.createRectangleROI(15, 23, 6, 4), PathClass.fromString("Stroma"));
+        cell.getMeasurementList().put("score", 0.75);
+        var inside = PathObjects.createDetectionObject(ROIs.createPointsROI(14, 22));
+        var outside = PathObjects.createDetectionObject(ROIs.createPointsROI(22, 21));
+        PathIO.exportObjectsAsGeoJSON(file, List.of(cell, inside, outside), PathIO.GeoJsonExportOptions.FEATURE_COLLECTION);
+        var source = new WrappedBufferedImageServer("test", new BufferedImage(64, 64, BufferedImage.TYPE_INT_RGB));
+        var crop = new CroppedImageServer(source, ImageRegion.createInstance(10, 20, 20, 20, 0, 0));
+        try (var image = new ImageData<>(crop)) {
+            var selection = PreparedGeometryFactory.prepare(ROIs.createRectangleROI(1, 1, 7, 9).getGeometry());
+            var result = ResultImporter.readPredictionsWithStats(image, List.of(file.toString()),
+                    "model", "run", selection, null);
+            assertEquals(2, result.objects().size());
+            assertEquals(1, result.clipped());
+            assertEquals(1, result.dropped());
+            var saved = dir.resolve("saved.geojson");
+            ResultImporter.writePredictions(saved, result.objects(),
+                    ImageServerCoordinates.displayRegionInFullSlideCoordinates(crop), new ProgressListener() {
+                        public void onStatus(String message) {}
+                        public void onHeartbeat(int seconds) {}
+                    });
+            var restored = PathIO.readObjects(saved.toFile()).stream().filter(PathObject::isCell).findFirst().orElseThrow();
+            assertEquals(63, restored.getROI().getArea());
+            assertEquals(11, restored.getROI().getBoundsX());
+            assertEquals(21, restored.getROI().getBoundsY());
+            assertEquals(12, PathObjectTools.getNucleusROI(restored).getArea());
+            assertEquals(15, PathObjectTools.getNucleusROI(restored).getBoundsX());
+            assertEquals(0.75, restored.getMeasurementList().get("score"));
         }
     }
 

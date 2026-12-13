@@ -81,6 +81,8 @@ class TIATask:
                 auto_get_mask=bool(req.get("auto_get_mask", True)),
                 visible_bounds=req.get("visible_bounds"),
                 mpp=req.get("mpp"),
+                selection=req.get("selection"),
+                native_export=bool(req.get("native_export", False)),
                 on_status=report,
             )
             report("Ready for import.")

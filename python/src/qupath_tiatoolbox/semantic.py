@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
+from itertools import chain
 from pathlib import Path
 from typing import Any, Callable
 
+import numpy as np
 from shapely import make_valid
 from shapely.errors import GEOSException
 from shapely.geometry import GeometryCollection, MultiPolygon, Polygon, mapping, shape
@@ -18,12 +20,52 @@ logger = logging.getLogger(__name__)
 
 
 class QuPathSemanticSegmentor(SemanticSegmentor):
-    """Keep the engine's predictions and contours, write each region just once."""
+    """Export labels for QuPath tracing or retain the standalone GeoJSON path."""
 
     on_status: Callable[[str], None] = logger.info
     geometry: dict[str, int]
+    native_export = False
+    raster: dict[str, Any]
+
+    def infer_wsi(self, dataloader, save_path, **kwargs):
+        if not self.native_export:
+            return super().infer_wsi(dataloader=dataloader, save_path=save_path, **kwargs)
+        from tiatoolbox.models.architecture.utils import eval_model_if_nn_module
+        from tiatoolbox.models.engine.semantic_segmentor import get_wsi_output_shape
+
+        # TIAToolbox supplies the WSI grid, readers, pre-processing and model.
+        # The usual full probability canvas can exceed RAM before tracing starts.
+        self.model = eval_model_if_nn_module(model=self.model)
+        infer = self._get_model_attr("infer_batch")
+        dataset = dataloader.dataset
+        h, w = get_wsi_output_shape(dataset)
+        x, y, right, bottom = map(int, self.mask_bounds)
+        width, height = min(w, right) - x, min(h, bottom) - y
+        if width <= 0 or height <= 0:
+            raise ValueError("The selected tiles lie outside the image.")
+
+        def predictions():
+            for batch in dataloader:
+                values = infer(self.model, batch["image"], device=self.device)
+                yield from zip(batch["output_locs"].numpy(), values, strict=True)
+
+        labels = kwargs.get("class_dict") or self._get_model_attr("class_dict")
+        path = save_path.parent / "labels.bin"
+        self.raster = _write_labels(
+            path, _merged_rows(predictions(), x, y, width, height), self._get_model_attr("postproc_func"),
+            labels, self._ioconfig.ignore_index, self._calculate_scale_factor(dataloader), (x, y),
+            self.on_status,
+        )
+        return {"path": path}
+
+    def post_process_wsi(self, raw_predictions, save_path, **kwargs):
+        if self.native_export:
+            return raw_predictions
+        return super().post_process_wsi(raw_predictions, save_path, **kwargs)
 
     def save_predictions(self, processed_predictions, output_type, save_path, **kwargs):
+        if self.native_export:
+            return processed_predictions["path"]
         # The sidecar always runs one slide in WSI mode. For ordinary in-memory
         # predictions ask the native converter for features, avoiding a large
         # pretty-printed intermediate file and a second parse of all coordinates.
@@ -47,6 +89,74 @@ class QuPathSemanticSegmentor(SemanticSegmentor):
             )
         self.geometry = _write_regions(path, collection["features"], self.on_status)
         return path
+
+
+def _merged_rows(predictions, x0, y0, width, height):
+    """Average overlapping output tiles, flushing rows as soon as no later tile can touch them."""
+    sums = counts = None
+    top = y0
+    for bounds, tile in predictions:
+        x, y, right, bottom = map(int, bounds)
+        h, w, channels = tile.shape
+        if (bottom - y, right - x) != (h, w) or y < top or x < x0:
+            raise ValueError("Unexpected segmentation tile dimensions or grid order.")
+        if sums is None:
+            sums = np.zeros((h, width, channels), dtype=np.float32)
+            counts = np.zeros((h, width, 1), dtype=np.uint32)
+        while top < y:
+            n = min(y - top, h, y0 + height - top)
+            if n <= 0:
+                raise ValueError("Segmentation tile lies outside the image.")
+            yield sums[:n] / np.maximum(counts[:n], 1).astype(np.float32)
+            sums[:-n], counts[:-n] = sums[n:], counts[n:]
+            sums[-n:] = 0
+            counts[-n:] = 0
+            top += n
+        left = x - x0
+        end = min(right - x0, width)
+        if left < end and np.any(tile):
+            sums[:, left:end] += tile[:, :end - left]
+            counts[:, left:end] += 1
+    if sums is None:
+        raise ValueError("No segmentation predictions were produced.")
+    n = y0 + height - top
+    yield sums[:n] / np.maximum(counts[:n], 1).astype(np.float32)
+
+
+def _write_labels(path, blocks, postproc, classes, ignore, scale, origin, report):
+    """Write an ephemeral row-major map. Reserve the largest value for unanalysed pixels."""
+    labels = {int(k): str(v) for k, v in (classes or {}).items()}
+    first = next(blocks)
+    width, channels = first.shape[1:]
+    maximum = max(max(labels, default=0), channels - 1, 1)
+    dtype = np.dtype("u1" if maximum < 255 else ">u2")
+    masked = np.iinfo(dtype).max
+    if maximum >= masked:
+        raise ValueError("Too many classes for a 16-bit segmentation map.")
+    present = set()
+    height = 0
+    strips = chain([first], blocks)
+    # The single-output tissue model applies a morphological filter across
+    # rows. Give it the whole low-resolution plane to avoid strip seams.
+    if channels == 1:
+        strips = [np.concatenate(list(strips))]
+    with path.open("wb") as output:
+        for values in strips:
+            prediction = np.asarray(postproc(values))
+            if prediction.shape != values.shape[:2] or prediction.min() < 0 or prediction.max() >= masked:
+                raise ValueError("Unexpected segmentation labels or dimensions.")
+            strip = prediction.astype(dtype, copy=True)
+            strip[~np.any(values, axis=-1)] = masked
+            present.update(map(int, np.unique(strip)))
+            strip.tofile(output)
+            height += len(strip)
+    report("Label map ready for tracing…")
+    present.discard(masked)
+    present.discard(ignore)
+    sx, sy = np.broadcast_to(scale, (2,))
+    return dict(width=int(width), height=int(height), bytes=dtype.itemsize,
+                x=int(origin[0]), y=int(origin[1]), scale_x=float(sx), scale_y=float(sy),
+                classes={i: labels.get(i, str(i)) for i in sorted(present)})
 
 
 def _write_regions(path: Path, features: list[dict], on_status: Callable[[str], None]) -> dict[str, int]:

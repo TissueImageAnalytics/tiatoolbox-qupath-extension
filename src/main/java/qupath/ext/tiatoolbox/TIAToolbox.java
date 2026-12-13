@@ -8,6 +8,7 @@ import qupath.ext.tiatoolbox.core.InferenceRequest;
 import qupath.ext.tiatoolbox.core.InferenceResponse;
 import qupath.ext.tiatoolbox.core.ProgressListener;
 import qupath.ext.tiatoolbox.core.ResultImporter;
+import qupath.ext.tiatoolbox.core.SemanticRegions;
 import qupath.ext.tiatoolbox.core.TiaRunner;
 import qupath.ext.tiatoolbox.core.TrainingRequest;
 import qupath.ext.tiatoolbox.core.TrainingResponse;
@@ -18,6 +19,12 @@ import qupath.ext.tiatoolbox.ui.TrainedModelInfo;
 import qupath.lib.images.ImageData;
 import qupath.lib.scripting.QP;
 import qupath.lib.objects.PathObject;
+import qupath.lib.roi.GeometryTools;
+import qupath.lib.roi.RoiTools;
+import qupath.lib.roi.interfaces.ROI;
+import org.locationtech.jts.geom.prep.PreparedGeometry;
+import org.locationtech.jts.geom.prep.PreparedGeometryFactory;
+import org.locationtech.jts.geom.util.AffineTransformation;
 
 import java.awt.image.BufferedImage;
 import java.io.IOException;
@@ -27,9 +34,13 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.List;
+import java.util.Collection;
+import java.util.Comparator;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+
+import static qupath.ext.tiatoolbox.core.ProgressListener.checkCancelled;
 
 /**
  * Public scripting API for the TIAToolbox QuPath extension.
@@ -100,12 +111,6 @@ public final class TIAToolbox {
         }
     }
 
-    private static void checkCancelled(ProgressListener listener) {
-        if (Thread.currentThread().isInterrupted() || listener.isCancelled()) {
-            throw new CancellationException("TIAToolbox run cancelled.");
-        }
-    }
-
     private static void reserveRuntime(ProgressListener listener) {
         try {
             do {
@@ -118,13 +123,13 @@ public final class TIAToolbox {
         }
     }
 
-    private static TiaRunner runner(Path pythonExe) throws Exception {
+    private static BridgeManager runtime(Path pythonExe) {
         if (bridge != null && !pythonExe.equals(bridge.pythonExe())) closeBridge();
         if (bridge == null) {
             bridge = new BridgeManager(pythonExe);
             registerShutdownHookOnce();
         }
-        return bridge.runner();
+        return bridge;
     }
 
     private static void registerShutdownHookOnce() {
@@ -162,6 +167,8 @@ public final class TIAToolbox {
         private String pythonExecutable;
         private String artifactPath;
         private boolean autoGetMask = true;
+        private List<ROI> areas = List.of();
+        private SemanticRegions.Options regions = new SemanticRegions.Options(0, 0, false);
 
         private Builder() {}
 
@@ -209,6 +216,22 @@ public final class TIAToolbox {
         /** Whether WSI-mode inference should auto-generate a tissue mask. */
         public Builder autoGetMask(boolean autoGetMask) {
             this.autoGetMask = autoGetMask;
+            return this;
+        }
+
+        /** Snapshot this image's selected areas. An empty or unsupported selection never runs the whole slide. */
+        public Builder selectedAnnotations(Collection<? extends PathObject> annotations) {
+            if (annotations.isEmpty() || annotations.stream().anyMatch(a -> !a.isAnnotation() || !a.hasROI()
+                    || !a.getROI().isArea() || a.getROI().isEmpty()
+                    || a.getROI().getZ() != 0 || a.getROI().getT() != 0))
+                throw new IllegalArgumentException("Select one or more area annotations on the first image plane.");
+            areas = annotations.stream().map(PathObject::getROI).toList();
+            return this;
+        }
+
+        /** Minimum region and hole areas in square microns, and whether to group regions by class. */
+        public Builder segmentationRegions(double minArea, double minHoleArea, boolean merge) {
+            regions = new SemanticRegions.Options(minArea, minHoleArea, merge);
             return this;
         }
 
@@ -279,9 +302,12 @@ public final class TIAToolbox {
     private final String pythonExecutableOverride;
     private final String artifactPath;
     private final boolean autoGetMask;
+    private final List<ROI> areas;
+    private final SemanticRegions.Options regions;
 
     /** This run's output folder, created lazily on the first {@code run(...)}. */
     private Path runResultsDir;
+    private boolean published;
     private int imageIndex;
 
     private TIAToolbox(Builder b) {
@@ -294,6 +320,8 @@ public final class TIAToolbox {
         this.pythonExecutableOverride = b.pythonExecutable;
         this.artifactPath = b.artifactPath;
         this.autoGetMask = b.autoGetMask;
+        this.areas = b.areas;
+        this.regions = b.regions;
     }
 
     // -- Run entry points -----------------------------------------------------
@@ -337,35 +365,87 @@ public final class TIAToolbox {
         var wsiPath = ImageServerCoordinates.sourcePath(server);
         if (wsiPath == null) throw new IllegalStateException("Image has no file path on disk; cannot run inference.");
 
+        checkCancelled(listener);
+        var selection = selection(region);
+        var mpp = ImageServerCoordinates.pixelSizeMicrons(server);
+        double pixelArea = regions.pixelArea(mpp);
         reserveRuntime(listener);
+        Path staging = null;
         try {
             checkCancelled(listener);
-            var runner = runner(resolvePythonExe());
-            checkCancelled(listener);
             var saveDir = imageSaveDir(wsiPath);
+            // Only publish a complete image. A cancelled job can leave partial JSON,
+            // loader caches or a large label map, even after forced termination.
+            staging = Files.createTempDirectory(runResultsDir, ".working-");
+            var raw = staging.resolve("engine");
+            var wkt = selection == null ? null : AffineTransformation.translationInstance(region.x(), region.y())
+                    .transform(selection.getGeometry()).toText();
             var request = new InferenceRequest(engine, model, wsiPath.toAbsolutePath().toString(),
-                    saveDir.toAbsolutePath().toString(), device, batchSize, numWorkers, classes,
-                    artifactPath, autoGetMask, visibleBoundsFor(region),
-                    ImageServerCoordinates.pixelSizeMicrons(server));
+                    raw.toAbsolutePath().toString(), device, batchSize, numWorkers, classes,
+                    artifactPath, autoGetMask, visibleBoundsFor(region), mpp, wkt, true);
 
-            var response = InferenceResponse.fromJson(runner.runInference(request.toJson(), listener));
+            var response = InferenceResponse.fromJson(runtime(resolvePythonExe()).runInference(request.toJson(), listener));
             checkCancelled(listener);
             if (!response.ok()) {
+                if (response.trace() != null) logger.error("Inference failed: {}", response.trace());
                 throw new RuntimeException(response.message() == null ? "Inference failed" : response.message());
             }
-            listener.onStatus("Reading predictions and checking image bounds…");
-            var result = ResultImporter.readPredictionsWithStats(imageData, response.geojson(), model,
-                    runResultsDir.getFileName().toString());
+            var run = runResultsDir.getFileName().toString();
+            Predictions predictions;
+            if (response.raster() != null) {
+                predictions = SemanticRegions.trace(raw.resolve("labels.bin"), response.raster(), regions,
+                        pixelArea, region, selection, model, run, listener);
+            } else {
+                listener.onStatus("Reading predictions and checking image bounds…");
+                var result = ResultImporter.readPredictionsWithStats(imageData, response.geojson(), model,
+                        run, selection, listener);
+                predictions = new Predictions(result.objects(), result.clipped(), result.dropped(), response.geometry());
+            }
+            Path ready = raw;
+            if (response.raster() != null || selection != null) {
+                ready = Files.createDirectory(staging.resolve("results"));
+                ResultImporter.writePredictions(ready.resolve("predictions.geojson"), predictions.objects(), region, listener);
+            }
             checkCancelled(listener);
+            Files.move(ready, saveDir);
+            published = true;
             logger.info("Predictions for {}: {} ready for import, {} clipped, {} outside image",
-                    wsiPath.getFileName(), result.objects().size(), result.clipped(), result.dropped());
-            return new Predictions(result.objects(), result.clipped(), result.dropped(), response.geometry());
+                    wsiPath.getFileName(), predictions.objects().size(), predictions.clipped(), predictions.outside());
+            return predictions;
         } catch (RuntimeException e) {
             throw e;
         } catch (Exception e) {
+            checkCancelled(listener);
             throw new RuntimeException(e);
         } finally {
-            RUNTIME.unlock();
+            try {
+                if (staging != null) cleanStaging(staging);
+            } finally {
+                RUNTIME.unlock();
+            }
+        }
+    }
+
+    private PreparedGeometry selection(ImageServerCoordinates.DisplayRegion region) {
+        if (areas.isEmpty()) return null;
+        var area = GeometryTools.ensurePolygonal(GeometryTools.constrainToBounds(
+                RoiTools.union(areas).getGeometry(), 0, 0, region.width(), region.height()));
+        if (!area.isValid() || area.getArea() <= 0)
+            throw new IllegalArgumentException("Select valid area annotations inside the image.");
+        return PreparedGeometryFactory.prepare(area);
+    }
+
+    private void cleanStaging(Path staging) {
+        try {
+            try (var paths = Files.walk(staging)) {
+                for (var path : paths.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
+            }
+            if (!published) {
+                Files.deleteIfExists(runResultsDir);
+                runResultsDir = null;
+            }
+        } catch (IOException | java.io.UncheckedIOException e) {
+            logger.warn("Could not remove temporary inference files in {}", staging, e);
         }
     }
 
@@ -485,7 +565,7 @@ public final class TIAToolbox {
                 var python = RuntimePaths.installedPython();
                 if (python == null) throw new IllegalStateException(
                         "Install or update the Python runtime using Extensions → TIAToolbox → Install Python runtime…");
-                var runner = runner(python);
+                var runner = runtime(python).runner();
                 synchronized (TRAINING) {
                     checkCancelled(listener);
                     activeTrainer = runner;

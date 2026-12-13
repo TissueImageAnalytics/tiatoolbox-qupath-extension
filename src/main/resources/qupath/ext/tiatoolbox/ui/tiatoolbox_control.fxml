@@ -125,9 +125,26 @@
         <fx:define><ToggleGroup fx:id="scopeGroup"/></fx:define>
         <RadioButton fx:id="scopeCurrent" text="%ui.scope.current"
                      selected="true" toggleGroup="$scopeGroup"/>
+        <RadioButton fx:id="scopeSelected" text="%ui.scope.selected" toggleGroup="$scopeGroup">
+            <tooltip><Tooltip text="%ui.scope.selected-tip" wrapText="true" maxWidth="320"/></tooltip>
+        </RadioButton>
         <RadioButton fx:id="scopeProject" text="%ui.scope.project"
                      toggleGroup="$scopeGroup"/>
     </HBox>
+
+    <VBox fx:id="regionOptions" spacing="6" visible="false">
+        <HBox spacing="8" alignment="CENTER_LEFT">
+            <Label text="%ui.region.area"/>
+            <Spinner fx:id="minArea" editable="true" prefWidth="100">
+                <tooltip><Tooltip text="%ui.region.area-tip" wrapText="true" maxWidth="320"/></tooltip>
+            </Spinner>
+            <Label text="%ui.region.holes"/>
+            <Spinner fx:id="minHole" editable="true" prefWidth="100">
+                <tooltip><Tooltip text="%ui.region.holes-tip" wrapText="true" maxWidth="320"/></tooltip>
+            </Spinner>
+        </HBox>
+        <CheckBox fx:id="mergeRegions" text="%ui.region.merge"/>
+    </VBox>
 
     <!-- Device + Batch size, inline (no Additional Options pane). -->
     <GridPane hgap="8.0" vgap="6.0">

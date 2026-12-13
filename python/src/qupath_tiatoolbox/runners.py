@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import os
+import time
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -89,20 +90,25 @@ def run_engine(
     auto_get_mask: bool = True,
     visible_bounds: Any | None = None,
     mpp: Any | None = None,
+    selection: str | None = None,
+    native_export: bool = False,
     on_status: Callable[[str], None] = logger.info,
 ) -> dict[str, Any]:
-    """Run one tiatoolbox engine on one WSI and return GeoJSON output paths.
+    """Run one tiatoolbox engine on a WSI, optionally restricted to intersecting tiles.
 
     Supply a catalog engine and model, or an exported training directory or
     model_config.yaml via ``artifact_path``. The export determines its engine.
     ``mpp`` is QuPath's pixel size, used only if the file records none.
     A negative ``num_workers`` chooses loader workers from the image size.
+    ``selection`` is a WKT polygon or multipolygon in full-slide pixels.
+    Java clips the returned predictions to the precise selection boundary.
 
     Returns
     -------
     dict with keys:
         ``geojson``: list[str] of output GeoJSON paths (one per input WSI).
         ``geometry``: semantic feature counts before QuPath import.
+        ``raster``: labels.bin description for native semantic export instead of features.
     """
     wsi = Path(wsi_path)
     if not wsi.exists():
@@ -118,6 +124,15 @@ def run_engine(
             raise ValueError(f"Choose a new or empty output directory: {out_dir}") from exc
 
     reader_overrides, pixels = _inspect_slide(wsi, mpp, visible_bounds)
+    if selection is not None:
+        from shapely import from_wkt
+
+        area = from_wkt(selection)
+        if area.is_empty or not area.is_valid or area.area <= 0:
+            raise ValueError("Select one or more valid area annotations.")
+        pixels = min(pixels, math.ceil(area.area))
+    else:
+        area = None
     if num_workers < 0:
         num_workers = _auto_workers(pixels)
 
@@ -130,6 +145,7 @@ def run_engine(
         classes = None
         if (
             engine == "semantic_segmentor"
+            and not native_export
             and ioconfig.ignore_index is None
             and engine_model.class_dict
             and (auto_get_mask or visible_bounds is not None)
@@ -178,6 +194,7 @@ def run_engine(
 
     if engine == "semantic_segmentor":
         eng.on_status = on_status
+        eng.native_export = native_export
         if classes:
             run_kwargs["class_dict"] = dict(enumerate(classes))
     elif engine == "nucleus_detector" and classes:
@@ -202,9 +219,22 @@ def run_engine(
     )
 
     on_status(f"Running inference on {wsi.name} using {describe(device)}…")
+    # Only the engine in this call gets a wrapper. Workers see the unmodified
+    # dataset, never the Java callback or a reference to the engine.
+    get_loader = getattr(eng, "get_dataloader", None)
+    if get_loader is not None:
+        def monitored(**kwargs: Any) -> _InferenceBatches:
+            loader = get_loader(**kwargs)
+            if area is not None:
+                _select_tiles(loader.dataset, eng._calculate_scale_factor(loader), area)
+            return _InferenceBatches(loader, on_status)
+
+        eng.get_dataloader = monitored
     # TIAToolbox 2.2.1 reports attempted repairs through the root logger.
     repairs = _GeometryWarnings()
-    logging.getLogger().addFilter(repairs)
+    root = logging.getLogger()
+    original_filters = tuple(root.filters)
+    root.addFilter(repairs)
     try:
         result = eng.run(**run_kwargs)
     except ValueError as exc:
@@ -215,10 +245,20 @@ def run_engine(
             ) from exc
         raise
     finally:
-        logging.getLogger().removeFilter(repairs)
+        if get_loader is not None:
+            del eng.get_dataloader
+            eng.dataloader = None
+        root.removeFilter(repairs)
+        # EngineABC 2.2.1 adds this per image but skips removal on exceptions.
+        for item in tuple(root.filters):
+            if (item not in original_filters and type(item).__module__ == "tiatoolbox"
+                    and type(item).__name__ == "DuplicateFilter"):
+                root.removeFilter(item)
         if repairs.count:
             logger.warning("TIAToolbox attempted to repair %d invalid geometries in %s.", repairs.count, wsi.name)
 
+    if engine == "semantic_segmentor" and native_export:
+        return {"geojson": [], "raster": eng.raster}
     geojsons = _collect_geojson_paths(result, out_dir)
     logger.info("Engine produced %d GeoJSON file(s): %s", len(geojsons), geojsons)
 
@@ -231,6 +271,49 @@ def run_engine(
     if engine == "semantic_segmentor":
         response["geometry"] = eng.geometry
     return response
+
+
+class _InferenceBatches:
+    """Check for cancellation between inference batches, including with persistent workers."""
+
+    def __init__(self, loader: Any, report: Callable[[str], None]) -> None:
+        self.loader = loader
+        self.dataset = loader.dataset
+        self.report = report
+
+    def __len__(self) -> int:
+        return len(self.loader)
+
+    def __iter__(self):
+        total = len(self)
+        self.report(f"Reading patches for {total:,} {'batch' if total == 1 else 'batches'}…")
+        next_update = 0.0
+        for index, batch in enumerate(self.loader, 1):
+            now = time.monotonic()
+            if now >= next_update or index == total:
+                self.report(f"Predicting batch {index:,} of {total:,}…")
+                next_update = now + 0.25
+            yield batch
+        self.report("Processing predictions…")
+
+
+def _select_tiles(dataset: Any, scale: Any, area: Any) -> None:
+    """Inputs include context. Test the output footprint, keeping the original stitching grid."""
+    import shapely
+
+    has_outputs = len(dataset.outputs) > 0
+    coords = dataset.outputs if has_outputs else dataset.inputs
+    xy = np.broadcast_to(np.asarray(scale, dtype=float), (2,))
+    shapely.prepare(area)
+    selected = np.zeros(len(coords), dtype=bool)
+    for start in range(0, len(coords), 16384):
+        boxes = shapely.box(*(coords[start:start + 16384] * np.tile(xy, 2)).T)
+        selected[start:start + len(boxes)] = shapely.intersects(area, boxes) & ~shapely.touches(area, boxes)
+    if not selected.any():
+        raise ValueError("No prediction tiles intersect the selected areas. Check the tissue mask and selection.")
+    dataset.inputs = dataset.inputs[selected]
+    if has_outputs:
+        dataset.outputs = dataset.outputs[selected]
 
 
 def _load_training_export(path: Path) -> tuple[str, Any, Any]:
