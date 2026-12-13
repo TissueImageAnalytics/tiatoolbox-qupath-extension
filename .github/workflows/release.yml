@@ -16,14 +16,16 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       jar: ${{ steps.version.outputs.jar }}
+      catalog_token: ${{ steps.credentials.outputs.configured }}
     steps:
       - name: Check catalog credentials are configured
+        id: credentials
         env:
           HAS_TOKEN: ${{ secrets.CATALOG_TOKEN != '' }}
         run: |
+          echo "configured=$HAS_TOKEN" >> "$GITHUB_OUTPUT"
           if [[ "$HAS_TOKEN" != true ]]; then
-            echo "::error::Set CATALOG_TOKEN with Contents write access to TissueImageAnalytics/qupath-catalog."
-            exit 1
+            echo "::warning::CATALOG_TOKEN is not configured; the release will be published without updating qupath-catalog."
           fi
       - uses: actions/checkout@v7
         with:
@@ -69,6 +71,7 @@ jobs:
   # A failed catalog push can be retried independently of publishing.
   catalog:
     needs: [preflight, publish]
+    if: needs.preflight.outputs.catalog_token == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

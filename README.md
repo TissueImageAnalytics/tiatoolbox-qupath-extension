@@ -228,9 +228,11 @@ to report progress and check for cancellation.
 
 ### Publishing a release
 
-1. Configure the Actions secret `CATALOG_TOKEN` with **Contents** read and
-   write access to [qupath-catalog](https://github.com/TissueImageAnalytics/qupath-catalog).
-   The token owner needs permission to push to its default branch.
+1. To have the workflow update the catalog, configure the Actions secret
+   `CATALOG_TOKEN` with **Contents** read and write access to
+   [qupath-catalog](https://github.com/TissueImageAnalytics/qupath-catalog).
+   The token owner needs permission to push to its default branch. Without
+   this secret, the release is published but the catalog update is skipped.
 2. Set the same extension version in `build.gradle.kts`, both
    `pyproject.toml` files and `python/src/qupath_tiatoolbox/__init__.py`.
    Check the minimum QuPath version and catalog description in
@@ -239,9 +241,9 @@ to report progress and check for cancellation.
    `git tag v0.7.0` followed by `git push origin v0.7.0`.
 
 The [release workflow](.github/workflows/release.yml) runs both test suites,
-publishes the JAR and updates the catalog. If only the catalog update fails,
-fix the issue and choose **Re-run failed jobs** in Actions. Keep the published
-release and tag in place.
+publishes the JAR and updates the catalog when the token is configured. If only
+the catalog update fails, fix the issue and choose **Re-run failed jobs** in
+Actions. Keep the published release and tag in place.
 
 ## Current limitations
 
