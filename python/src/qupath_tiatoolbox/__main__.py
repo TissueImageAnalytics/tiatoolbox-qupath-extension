@@ -25,6 +25,7 @@ from ctypes import wintypes
 from py4j.clientserver import ClientServer, JavaParameters, PythonParameters
 
 from .bridge import TIATask
+from .log_config import configure_logging
 
 _STILL_ACTIVE = 259
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -71,6 +72,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="INFO",
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
     )
+    p.add_argument(
+        "--parent-pid",
+        type=int,
+        default=0,
+        help="Exit when this process ends (default: the parent process). On Windows the "
+        "venv launcher sits between QuPath and this interpreter, so QuPath passes its own PID.",
+    )
     return p.parse_args(argv)
 
 
@@ -112,16 +120,8 @@ def _watch_parent(parent_pid: int, shutdown: threading.Event) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
-    parent_pid = os.getppid()
-    logging.basicConfig(
-        level=args.log_level,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        stream=sys.stderr,
-    )
-    # py4j logs every connection open/close at INFO ("Closing down clientserver
-    # connection ..."), which the Java side triggers every couple of seconds and
-    # floods the log with normal lifecycle noise. Quiet py4j's INFO logs.
-    logging.getLogger("py4j").setLevel(logging.WARNING)
+    parent_pid = args.parent_pid if args.parent_pid > 0 else os.getppid()
+    configure_logging(args.log_level)
 
     shutdown = threading.Event()
     task = TIATask(shutdown)

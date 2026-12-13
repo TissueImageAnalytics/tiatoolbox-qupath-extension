@@ -14,9 +14,9 @@ import qupath.ext.tiatoolbox.TIAToolbox
 
 int added = TIAToolbox.builder()
         .model("hovernet_fast-pannuke")
-        .device("cuda")           // fall back to "cpu" if no GPU
+        .device("auto")           // a supported GPU if there is one, otherwise the CPU
         .batchSize(4)
         .build()
         .run()
 
-print "TIAToolbox: added ${added} nucleus objects to the hierarchy."
+print "TIAToolbox: added ${added} nucleus detections to the hierarchy."

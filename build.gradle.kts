@@ -1,4 +1,6 @@
 import java.net.URI
+import java.security.MessageDigest
+import java.util.HexFormat
 import java.util.zip.GZIPInputStream
 import java.util.zip.ZipFile
 
@@ -10,7 +12,7 @@ qupathExtension {
     name = "qupath-extension-tiatoolbox"
     version = "0.7.0"
     group = "io.github.qupath"
-    description = "Run TIAToolbox models from QuPath via a Python sidecar."
+    description = "Train and run TIAToolbox models in QuPath."
     automaticModule = "qupath.extension.tiatoolbox"
 }
 
@@ -19,6 +21,7 @@ dependencies {
     implementation(libs.bundles.logging)
     implementation(libs.qupath.fxtras)
     implementation("net.sf.py4j:py4j:0.10.9.7")
+    implementation("org.yaml:snakeyaml:2.5") // provided by QuPath 0.7
 
     testImplementation(libs.junit)
 }
@@ -46,7 +49,6 @@ val uvVersion = "0.11.15"
 val uvPlatforms = listOf(
     UvPlatform("uv-x86_64-unknown-linux-gnu.tar.gz",  "uv-linux-x86_64",   false),
     UvPlatform("uv-aarch64-apple-darwin.tar.gz",      "uv-macos-arm64",    false),
-    UvPlatform("uv-x86_64-apple-darwin.tar.gz",       "uv-macos-x86_64",   false),
     UvPlatform("uv-x86_64-pc-windows-msvc.zip",       "uv-win-x86_64.exe", true),
 )
 
@@ -97,7 +99,10 @@ val copySidecarSources by tasks.registering {
     description = "Copy the Python sidecar source into the JAR resources and write a MANIFEST."
     val sidecarSrc = rootProject.file("python")
     val sidecarOut = generatedRuntimeDir.map { it.dir("$runtimeResourcePrefix/sidecar") }
-    inputs.dir(sidecarSrc)
+    val sources = fileTree(sidecarSrc) {
+        include("pyproject.toml", "README.md", "src/**/*.py")
+    }
+    inputs.files(sources)
     outputs.dir(sidecarOut)
 
     doLast {
@@ -105,28 +110,33 @@ val copySidecarSources by tasks.registering {
         if (dst.exists()) dst.deleteRecursively()
         dst.mkdirs()
         val collected = mutableListOf<String>()
-        sidecarSrc.walkTopDown()
-            .filter { it.isFile }
-            .filter { !it.path.contains("__pycache__") }
-            .filter { !it.path.contains(".egg-info") }
-            .filter { !it.name.endsWith(".pyc") }
-            .filter { !it.path.contains("/build/") && !it.path.contains("/dist/") }
-            .forEach { f ->
-                val rel = sidecarSrc.toPath().relativize(f.toPath()).toString()
-                    .replace('\\', '/')
-                val out = dst.resolve(rel)
-                out.parentFile.mkdirs()
-                f.copyTo(out, overwrite = true)
-                collected.add(rel)
-            }
+        sources.forEach { f ->
+            val rel = f.relativeTo(sidecarSrc).invariantSeparatorsPath
+            val out = dst.resolve(rel)
+            out.parentFile.mkdirs()
+            f.copyTo(out, overwrite = true)
+            collected.add(rel)
+        }
         collected.sort()
         dst.resolve("MANIFEST").writeText(collected.joinToString("\n") + "\n")
+        // Older sidecars silently ignore new training options, even when the
+        // TIAToolbox dependency has not changed. Identify the installed code too.
+        val digest = MessageDigest.getInstance("SHA-256")
+        collected.filter { it.endsWith(".py") || it == "pyproject.toml" }.forEach { rel ->
+            digest.update(rel.toByteArray())
+            digest.update(0.toByte())
+            digest.update(dst.resolve(rel).readBytes())
+            digest.update(0.toByte())
+        }
+        dst.resolve("SHA256").writeText(HexFormat.of().formatHex(digest.digest()))
         logger.lifecycle("Sidecar: ${collected.size} files copied to $dst")
     }
 }
 
 sourceSets.named("main") {
     resources.srcDir(generatedRuntimeDir)
+    // Incremental builds may still contain a launcher for a retired platform.
+    resources.exclude("$runtimeResourcePrefix/uv-macos-x86_64")
 }
 
 tasks.named("processResources") {

@@ -1,11 +1,18 @@
 [project]
+# Keep shared metadata above dependencies. Advanced installs replace the
+# dependency and source configuration below with the chosen checkout.
 name = "qupath-tiatoolbox-runtime"
 version = "0.7.0"
 description = "Runtime env for the TIAToolbox QuPath extension (uv-managed)."
 requires-python = "==3.12.*"
 dependencies = [
     "qupath-tiatoolbox",
-    "tiatoolbox>=2.2.1",
+    "tiatoolbox==2.2.1",
+    # Newer macOS wheels require Sonoma (torch) or Sequoia (OpenCV).
+    "torch<2.12; sys_platform == 'darwin'",
+    "opencv-python<5.1; sys_platform == 'darwin'",
+    # Keep uv's universal lock from downgrading Windows and Linux too.
+    "opencv-python>=5.1; sys_platform != 'darwin'",
     "torch",
     "torchvision",
 ]

@@ -53,18 +53,20 @@ public class TIAToolboxExtension implements QuPathExtension, GitHubProject {
 
         var menu = qupath.getMenu("Extensions>" + RES.getString("extension.name"), true);
 
+        // Both entry points must return to the same window, including during a run.
+        var trainCommand = new TrainingCommand(qupath);
+        var installCommand = new RuntimeInstallCommand(qupath);
         var runItem = new MenuItem(RES.getString("menu.run"));
-        var command = new TIACommand(qupath);
+        var command = new TIACommand(qupath, trainCommand, installCommand);
+        trainCommand.setModelOpener(command::showModel);
         runItem.setOnAction(e -> command.run());
         menu.getItems().add(runItem);
 
         var trainItem = new MenuItem(RES.getString("menu.train"));
-        var trainCommand = new TrainingCommand(qupath);
         trainItem.setOnAction(e -> trainCommand.run());
         menu.getItems().add(trainItem);
 
         var installItem = new MenuItem(RES.getString("menu.install-runtime"));
-        var installCommand = new RuntimeInstallCommand(qupath);
         installItem.setOnAction(e -> installCommand.run());
         menu.getItems().add(installItem);
 
@@ -124,6 +126,6 @@ public class TIAToolboxExtension implements QuPathExtension, GitHubProject {
 
     @Override
     public GitHubRepo getRepository() {
-        return GitHubRepo.create(getName(), "qupath", "tiatoolbox-qupath-extension");
+        return GitHubRepo.create(getName(), "TissueImageAnalytics", "tiatoolbox-qupath-extension");
     }
 }

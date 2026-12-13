@@ -12,6 +12,8 @@
  */
 
 import qupath.ext.tiatoolbox.TIAToolbox
+import qupath.ext.tiatoolbox.ui.InferenceTarget
+import qupath.lib.gui.QuPathGUI
 import qupath.lib.scripting.QP
 
 def project = QP.getProject()
@@ -22,7 +24,7 @@ if (project == null) {
 
 def runner = TIAToolbox.builder()
         .model("resnet18-kather100k")
-        .device("cpu")
+        .device("auto")
         .batchSize(8)
         .build()
 
@@ -32,9 +34,8 @@ print "Running on ${entries.size()} image(s)…"
 entries.eachWithIndex { entry, i ->
     print "[${i + 1}/${entries.size()}] ${entry.getImageName()}"
     try {
-        def imageData = entry.readImageData()
-        int added = runner.run(imageData)
-        entry.saveImageData(imageData)
+        // Share viewer and saved-image handling with the inference dialog.
+        int added = InferenceTarget.forProject(QuPathGUI.getInstance(), project, entry).run(runner)
         print "  + ${added} objects"
     } catch (Exception e) {
         print "  ! failed: ${e.message}"

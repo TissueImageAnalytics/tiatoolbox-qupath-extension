@@ -7,6 +7,8 @@ import py4j.Protocol;
 
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Owns the lifecycle of the Python sidecar process and the Py4J
@@ -66,6 +68,48 @@ public final class BridgeManager implements AutoCloseable {
         logger.info("Bridge ready (python pid {}, port {})", process.pid(), pythonPort);
         this.runner = proxy;
         return runner;
+    }
+
+    /** Called with the runtime reserved. A blocked native call cannot poll the listener. */
+    public String runInference(String request, ProgressListener listener) throws Exception {
+        var task = runner();
+        var child = process;
+        var owner = Thread.currentThread();
+        var finished = new AtomicBoolean();
+        var watcher = Thread.ofPlatform().daemon().name("tiatoolbox-cancel").start(() -> {
+            try {
+                while (!listener.isCancelled() && !owner.isInterrupted()) Thread.sleep(150);
+                Thread.sleep(SHUTDOWN_GRACE.toMillis());
+                synchronized (finished) {
+                    if (finished.get()) return;
+                    logger.info("Stopping unresponsive inference process {}", child.pid());
+                    // Never lend out the proxy again, even while the OS is still
+                    // shutting the interpreter down.
+                    synchronized (this) {
+                        if (process == child) runner = null;
+                    }
+                    // Windows virtual environments run a launcher and a separate interpreter.
+                    child.descendants().toList().forEach(ProcessHandle::destroyForcibly);
+                    child.destroyForcibly();
+                }
+            } catch (InterruptedException ignored) {
+                // The call returned before the grace period elapsed.
+            }
+        });
+        try {
+            ProgressListener.checkCancelled(listener);
+            return task.runInference(request, listener);
+        } catch (RuntimeException e) {
+            if (owner.isInterrupted() || listener.isCancelled()) throw new CancellationException();
+            if (!child.isAlive() || child.waitFor(300, java.util.concurrent.TimeUnit.MILLISECONDS))
+                throw new IllegalStateException("The Python runtime exited during inference (code "
+                        + child.exitValue() + "). Check the QuPath log for details.", e);
+            throw e;
+        } finally {
+            // Disarm before the next caller can borrow this same process.
+            synchronized (finished) { finished.set(true); }
+            watcher.interrupt();
+        }
     }
 
     @Override

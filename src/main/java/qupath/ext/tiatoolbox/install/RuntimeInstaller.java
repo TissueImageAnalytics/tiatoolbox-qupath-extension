@@ -1,15 +1,21 @@
 package qupath.ext.tiatoolbox.install;
 
+import qupath.ext.tiatoolbox.TIAToolbox;
+
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
@@ -28,14 +34,9 @@ public final class RuntimeInstaller {
     /** Root path of the JAR resources holding runtime assets. */
     private static final String RES_BASE = "qupath/ext/tiatoolbox/runtime/";
 
-    /** Python version uv should provision into the venv. */
-    private static final String TARGET_PYTHON = "3.12";
-
-    /** Source override written into site-packages for editable local clones. */
-    private static final String LOCAL_TIA_PTH = "qupath_tiatoolbox_local_tiatoolbox.pth";
-
     private final Consumer<String> log;
     private volatile Process process;
+    private volatile boolean cancelled;
 
     public RuntimeInstaller(Consumer<String> log) {
         this.log = Objects.requireNonNull(log);
@@ -54,57 +55,116 @@ public final class RuntimeInstaller {
      * path to the venv's Python executable on success; throws on any failure.
      */
     public Path install(RuntimeInstallOptions options) throws IOException, InterruptedException {
-        options = Objects.requireNonNull(options);
-        var root = RuntimePaths.runtimeRoot();
-        Files.createDirectories(root);
-        Files.createDirectories(RuntimePaths.logsDir());
+        Objects.requireNonNull(options);
+        checkCancelled();
+        var uv = uvResourceName(System.getProperty("os.name"), System.getProperty("os.arch"),
+                System.getProperty("os.version"));
+        if (options.useLocalTiatoolboxClone()) {
+            validateLocalTiatoolboxClone(options.localTiatoolboxClone());
+        }
+        var root = RuntimePaths.runtimeRoot().toAbsolutePath();
+        try (var guard = TIAToolbox.beginRuntimeInstall()) {
+            Files.createDirectories(root);
+            // Separate QuPath processes may use the same user directory.
+            try (var channel = FileChannel.open(root.resolve(".install.lock"),
+                    StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                 var lock = channel.tryLock()) {
+                if (lock == null) {
+                    throw new IOException("Another QuPath instance is installing this runtime.");
+                }
+                log.accept("Runtime directory: " + root);
+                extractUvBinary(uv);
+                prepareProject(root, options);
+                return syncAndVerify(root);
+            }
+        }
+    }
 
-        log.accept("Runtime directory: " + root);
-        var tiatoolboxSource = prepareTiatoolboxSource(options);
+    private void prepareProject(Path root, RuntimeInstallOptions options) throws IOException, InterruptedException {
+        // A bad checkout or dependency conflict must leave a working environment and
+        // its editable Git source available. Only stage the small project files.
+        var staged = Files.createTempDirectory(root, ".setup-");
+        try {
+            var source = options.localTiatoolboxClone();
+            if (options.useRemoteTiatoolboxClone()) {
+                source = RuntimePaths.tiatoolboxSourceDir().getFileName();
+                cloneRemoteTiatoolbox(options, staged.resolve(source));
+            }
+            var sidecar = staged.resolve("sidecar");
+            extractSidecarSources(sidecar);
+            var project = staged.resolve("pyproject.toml");
+            writeProjectFile(project, options, source);
+            if (Files.isExecutable(RuntimePaths.venvPython())) {
+                log.accept("Checking dependencies before updating the runtime…");
+                runUvSync(staged, true);
+            }
+            checkCancelled();
+            // Once the update begins, an interrupted install must require repair.
+            Files.deleteIfExists(RuntimePaths.readyFile());
+            if (options.useRemoteTiatoolboxClone()) {
+                replaceDirectory(staged.resolve(source), RuntimePaths.tiatoolboxSourceDir());
+            }
+            replaceDirectory(sidecar, RuntimePaths.sidecarDir());
+            Files.move(project, RuntimePaths.projectFile(), StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            deleteRecursive(staged);
+        }
+    }
 
-        extractUvBinary();
-        extractSidecarSources();
-        writeProjectFile(options, tiatoolboxSource);
-        runUvSync();
-        configureLocalTiatoolboxOverride(options, tiatoolboxSource);
+    private static void replaceDirectory(Path staged, Path target) throws IOException {
+        deleteRecursive(target);
+        Files.move(staged, target);
+    }
+
+    private Path syncAndVerify(Path root) throws IOException, InterruptedException {
+        runUvSync(root, false);
 
         var python = RuntimePaths.venvPython();
         if (!Files.isExecutable(python)) {
             throw new IOException("uv sync completed but venv python is missing at " + python);
         }
+        log.accept("Checking TIAToolbox inference and training imports…");
+        runLoggedCommand(List.of(python.toString(), "-I", "-X", "utf8", "-c",
+                "from importlib.metadata import version; "
+                + "from qupath_tiatoolbox import runners, training; "
+                + "from tiatoolbox.models.training import load_trained_model; "
+                + "print('Installed TIAToolbox', version('tiatoolbox'))"), root);
+        checkCancelled();
+        Files.writeString(RuntimePaths.readyFile(), runtimeMarker());
         log.accept("Done. Runtime is ready at " + root);
         return python;
     }
 
-    /** Request cancellation of the running uv process, if any. */
+    /** Stop the active step and prevent any subsequent steps from starting. */
     public void cancel() {
+        cancelled = true;
         var p = process;
-        if (p != null && p.isAlive()) {
-            p.destroy();
-        }
+        if (p != null) stopProcess(p);
+    }
+
+    private static void stopProcess(Process p) {
+        p.descendants().forEach(ProcessHandle::destroyForcibly);
+        p.destroyForcibly();
+    }
+
+    private void checkCancelled() throws InterruptedException {
+        if (cancelled || Thread.currentThread().isInterrupted()) throw new InterruptedException();
     }
 
     // -- Steps ----------------------------------------------------------------
 
-    private void extractUvBinary() throws IOException {
-        var resourceName = uvResourceName();
+    private void extractUvBinary(String resourceName) throws IOException {
         var target = RuntimePaths.uvBinary();
         log.accept("Extracting uv binary (" + resourceName + ")…");
         try (var in = openResource(resourceName)) {
             Files.copy(in, target, StandardCopyOption.REPLACE_EXISTING);
         }
-        if (!RuntimePaths.isWindows()) {
-            target.toFile().setExecutable(true, true);
+        if (!RuntimePaths.isWindows() && !target.toFile().setExecutable(true, true)) {
+            throw new IOException("Cannot make uv executable at " + target);
         }
     }
 
-    private void extractSidecarSources() throws IOException {
-        var sidecarDir = RuntimePaths.sidecarDir();
-        if (Files.isDirectory(sidecarDir)) {
-            // Sidecar source rarely changes between extension versions, but
-            // delete-and-re-extract keeps things simple and avoids stale .py.
-            deleteRecursive(sidecarDir);
-        }
+    private void extractSidecarSources(Path sidecarDir) throws IOException {
         log.accept("Extracting sidecar source…");
         var manifest = readResourceText(RES_BASE + "sidecar/MANIFEST");
         var lines = manifest.lines().filter(s -> !s.isBlank()).toList();
@@ -117,27 +177,8 @@ public final class RuntimeInstaller {
         }
     }
 
-    private Path prepareTiatoolboxSource(RuntimeInstallOptions options) throws IOException, InterruptedException {
-        if (options.useRemoteTiatoolboxClone()) {
-            return cloneRemoteTiatoolbox(options);
-        }
-        if (options.useLocalTiatoolboxClone()) {
-            log.accept("TIAToolbox source: " + options.localTiatoolboxClone()
-                    + sourceModeSuffix(options));
-            validateLocalTiatoolboxClone(options.localTiatoolboxClone());
-            return options.localTiatoolboxClone();
-        }
-        return null;
-    }
-
-    private Path cloneRemoteTiatoolbox(RuntimeInstallOptions options) throws IOException, InterruptedException {
-        var target = RuntimePaths.tiatoolboxSourceDir();
-        if (Files.exists(target)) {
-            log.accept("Removing previous managed TIAToolbox clone: " + target);
-            deleteRecursive(target);
-        }
-        Files.createDirectories(target.getParent());
-
+    private void cloneRemoteTiatoolbox(RuntimeInstallOptions options, Path target)
+            throws IOException, InterruptedException {
         var cmd = new ArrayList<String>();
         cmd.add("git");
         cmd.add("clone");
@@ -156,138 +197,83 @@ public final class RuntimeInstaller {
                 : " (branch " + options.remoteTiatoolboxGitBranch() + ")"));
         runLoggedCommand(cmd, RuntimePaths.runtimeRoot());
         validateLocalTiatoolboxClone(target);
-        log.accept("TIAToolbox source: " + target
-                + sourceModeSuffix(options));
-        return target;
     }
 
-    private void writeProjectFile(RuntimeInstallOptions options, Path tiatoolboxSource) throws IOException {
-        var contents = readResourceText(RES_BASE + "pyproject.toml");
-        if (tiatoolboxSource != null
-                && (options.useRemoteTiatoolboxClone() || !options.editableLocalClone())) {
+    static String projectTemplate() throws IOException {
+        return readResourceText(RES_BASE + "pyproject.toml");
+    }
+
+    static String runtimeMarker() throws IOException {
+        return projectTemplate() + "\n" + readResourceText(RES_BASE + "sidecar/SHA256");
+    }
+
+    private void writeProjectFile(Path project, RuntimeInstallOptions options, Path tiatoolboxSource)
+            throws IOException {
+        var contents = projectTemplate();
+        if (tiatoolboxSource != null) {
+            log.accept("TIAToolbox source: " + tiatoolboxSource + sourceModeSuffix(options));
             contents = withLocalTiatoolboxSource(contents, options, tiatoolboxSource);
         }
-        Files.writeString(RuntimePaths.projectFile(), contents, StandardCharsets.UTF_8);
+        Files.writeString(project, contents, StandardCharsets.UTF_8);
         log.accept("Wrote pyproject.toml");
     }
 
-    private void runUvSync() throws IOException, InterruptedException {
+    private void runUvSync(Path project, boolean dryRun) throws IOException, InterruptedException {
         var cmd = new ArrayList<String>();
         cmd.add(RuntimePaths.uvBinary().toString());
         cmd.add("sync");
-        cmd.add("--python");
-        cmd.add(TARGET_PYTHON);
+        // The template's requires-python selects the interpreter for both workflows.
+        cmd.add("--managed-python");
         cmd.add("--project");
-        cmd.add(RuntimePaths.runtimeRoot().toString());
+        cmd.add(project.toAbsolutePath().toString());
         cmd.add("--reinstall-package");
         cmd.add("qupath-tiatoolbox");
-
-        log.accept("Running: " + String.join(" ", cmd));
+        if (dryRun) cmd.add("--dry-run");
 
         var pb = new ProcessBuilder(cmd);
-        pb.environment().remove("PYTHONHOME");
-        pb.environment().remove("PYTHONPATH");
-        pb.environment().put("PYTHONNOUSERSITE", "1");
-        pb.environment().put("PYTHONUTF8", "1");
-        pb.environment().put("UV_CACHE_DIR", RuntimePaths.uvCacheDir().toString());
-        // uv installs Python via python-build-standalone — store it under our root.
+        configureUvEnvironment(pb.environment(), RuntimePaths.venvDir());
+        pb.environment().put("UV_CACHE_DIR", RuntimePaths.uvCacheDir().toAbsolutePath().toString());
         pb.environment().put("UV_PYTHON_INSTALL_DIR",
-                RuntimePaths.runtimeRoot().resolve("python").toString());
-        // Suppress interactive prompts.
-        pb.environment().put("UV_NO_PROGRESS", "1");
-        pb.directory(RuntimePaths.runtimeRoot().toFile());
-        pb.redirectErrorStream(true);
-
-        var proc = pb.start();
-        process = proc;
-        try (var reader = new BufferedReader(
-                new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                log.accept(line);
-            }
-            int code = proc.waitFor();
-            if (code != 0) {
-                throw new IOException("uv sync exited with code " + code);
-            }
-        } catch (InterruptedException e) {
-            cancel();
-            try {
-                if (!proc.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)) {
-                    proc.destroyForcibly();
-                }
-            } finally {
-                Thread.currentThread().interrupt();
-            }
-            throw e;
-        } finally {
-            process = null;
-        }
+                RuntimePaths.runtimeRoot().resolve("python").toAbsolutePath().toString());
+        runLoggedCommand(pb, RuntimePaths.runtimeRoot());
     }
 
-    private void configureLocalTiatoolboxOverride(RuntimeInstallOptions options, Path tiatoolboxSource)
-            throws IOException, InterruptedException {
-        var sitePackages = sitePackagesDir();
-        var pth = sitePackages.resolve(LOCAL_TIA_PTH);
-
-        if (tiatoolboxSource == null || !options.useLocalTiatoolboxClone() || !options.editableLocalClone()) {
-            Files.deleteIfExists(pth);
-            return;
+    static void configureUvEnvironment(Map<String, String> env, Path venv) {
+        // Even with --project, uv honours an inherited environment path and can
+        // uninstall unrelated packages. Always use the extension's own venv.
+        for (var key : List.of("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "CONDA_PREFIX", "UV_PYTHON")) {
+            env.remove(key);
         }
-
-        Files.createDirectories(sitePackages);
-        var source = tiatoolboxSource.toString();
-        var contents = "import sys; p = " + pythonString(source)
-                + "; sys.path.remove(p) if p in sys.path else None; sys.path.insert(0, p)"
-                + System.lineSeparator();
-        Files.writeString(pth, contents, StandardCharsets.UTF_8);
-        log.accept("Installed editable TIAToolbox source override: " + pth);
-    }
-
-    private Path sitePackagesDir() throws IOException, InterruptedException {
-        var cmd = java.util.List.of(
-                RuntimePaths.venvPython().toString(),
-                "-c",
-                "import sysconfig; print(sysconfig.get_path('purelib'))"
-        );
-        var pb = new ProcessBuilder(cmd);
-        pb.environment().remove("PYTHONHOME");
-        pb.environment().remove("PYTHONPATH");
-        pb.environment().put("PYTHONNOUSERSITE", "1");
-        pb.directory(RuntimePaths.runtimeRoot().toFile());
-        pb.redirectErrorStream(true);
-
-        var proc = pb.start();
-        try (var reader = new BufferedReader(
-                new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
-            var output = reader.lines().toList();
-            var code = proc.waitFor();
-            if (code != 0 || output.isEmpty() || output.get(0).isBlank()) {
-                throw new IOException("Could not locate venv site-packages: "
-                        + String.join("\n", output));
-            }
-            return Path.of(output.get(0).trim());
-        } catch (InterruptedException e) {
-            proc.destroyForcibly();
-            Thread.currentThread().interrupt();
-            throw e;
-        }
+        env.put("UV_PROJECT_ENVIRONMENT", venv.toAbsolutePath().toString());
+        env.put("PYTHONNOUSERSITE", "1");
+        env.put("PYTHONUTF8", "1");
+        env.put("UV_NO_PROGRESS", "1");
     }
 
     // -- Helpers --------------------------------------------------------------
 
-    private static String uvResourceName() {
-        var os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-        var arch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
-        if (os.contains("win")) {
-            return "uv-win-x86_64.exe";
+    static String uvResourceName(String osName, String arch, String version) throws IOException {
+        var os = osName.toLowerCase(Locale.ROOT);
+        boolean x64 = "amd64".equalsIgnoreCase(arch) || "x86_64".equalsIgnoreCase(arch);
+        if (os.startsWith("windows") && x64) return "uv-win-x86_64.exe";
+        if (os.equals("linux") && x64) return "uv-linux-x86_64";
+        if (os.startsWith("mac") || os.equals("darwin")) {
+            if (!"aarch64".equalsIgnoreCase(arch) && !"arm64".equalsIgnoreCase(arch)) {
+                throw new IOException("TIAToolbox requires an Apple Silicon Mac running the ARM64 version of QuPath.");
+            }
+            int major;
+            try {
+                major = Integer.parseInt(version.split("\\.", 2)[0]);
+            } catch (NumberFormatException e) {
+                throw new IOException("Could not identify macOS version " + version, e);
+            }
+            if (major < 13) {
+                throw new IOException("TIAToolbox requires macOS 13 or newer on Apple Silicon.");
+            }
+            return "uv-macos-arm64";
         }
-        if (os.contains("mac")) {
-            return arch.contains("aarch") || arch.contains("arm")
-                    ? "uv-macos-arm64"
-                    : "uv-macos-x86_64";
-        }
-        return "uv-linux-x86_64";
+        throw new IOException("Unsupported platform " + osName + " (" + arch
+                + "). Use x86-64 Windows or Linux, or macOS 13+ on Apple Silicon.");
     }
 
     private static InputStream openResource(String name) throws IOException {
@@ -316,140 +302,65 @@ public final class RuntimeInstaller {
     }
 
     private static String sourceModeSuffix(RuntimeInstallOptions options) {
-        if (!options.editableLocalClone()) {
-            return "";
-        }
-        return options.useRemoteTiatoolboxClone()
-                ? " (editable install)"
-                : " (editable source override)";
+        return options.editableLocalClone() ? " (editable install)" : "";
     }
 
-    private void runLoggedCommand(java.util.List<String> cmd, Path directory)
+    private void runLoggedCommand(List<String> cmd, Path directory)
             throws IOException, InterruptedException {
-        log.accept("Running: " + String.join(" ", cmd));
+        runLoggedCommand(new ProcessBuilder(cmd), directory);
+    }
 
-        var pb = new ProcessBuilder(cmd);
+    private void runLoggedCommand(ProcessBuilder pb, Path directory)
+            throws IOException, InterruptedException {
+        var cmd = pb.command();
+        log.accept("Running: " + String.join(" ", cmd));
         pb.directory(directory.toFile());
         pb.redirectErrorStream(true);
 
+        checkCancelled();
         var proc = pb.start();
         process = proc;
         try (var reader = new BufferedReader(
                 new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+            checkCancelled();
             String line;
             while ((line = reader.readLine()) != null) {
                 log.accept(line);
             }
             int code = proc.waitFor();
+            checkCancelled();
             if (code != 0) {
                 throw new IOException(String.join(" ", cmd) + " exited with code " + code);
             }
-        } catch (InterruptedException e) {
-            cancel();
-            try {
-                if (!proc.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)) {
-                    proc.destroyForcibly();
-                }
-            } finally {
-                Thread.currentThread().interrupt();
-            }
+        } catch (IOException e) {
+            checkCancelled();
             throw e;
         } finally {
             process = null;
+            if (proc.isAlive()) stopProcess(proc);
         }
     }
 
-    private static String withLocalTiatoolboxSource(
+    static String withLocalTiatoolboxSource(
             String contents,
             RuntimeInstallOptions options,
             Path tiatoolboxSource) {
-        var sourceLine = "tiatoolbox = { path = "
-                + tomlString(tiatoolboxSource.toString())
-                + (options.editableLocalClone() ? ", editable = true" : "")
-                + " }";
-        var lines = contents.split("\\R", -1);
-        var out = new StringBuilder(contents.length() + sourceLine.length() + 32);
-        var inSources = false;
-        var sawSources = false;
-        var sourceWritten = false;
-
-        for (var line : lines) {
-            var trimmed = line.trim();
-            var startsTable = trimmed.startsWith("[") && !trimmed.startsWith("#");
-
-            if (inSources && startsTable && !trimmed.equals("[tool.uv.sources]")) {
-                if (!sourceWritten) {
-                    out.append(sourceLine).append(System.lineSeparator());
-                    sourceWritten = true;
-                }
-                inSources = false;
-            }
-
-            if (trimmed.equals("[tool.uv.sources]")) {
-                inSources = true;
-                sawSources = true;
-            }
-
-            if (inSources && isTomlKey(line, "tiatoolbox")) {
-                if (!sourceWritten) {
-                    out.append(sourceLine).append(System.lineSeparator());
-                    sourceWritten = true;
-                }
-                continue;
-            }
-
-            out.append(line).append(System.lineSeparator());
+        var dependencies = contents.indexOf("dependencies = [");
+        if (dependencies < 0) {
+            throw new IllegalStateException("Missing dependencies in bundled runtime template.");
         }
+        // The checkout supplies its own PyTorch dependencies and indexes.
+        return contents.substring(0, dependencies) + """
+                dependencies = ["qupath-tiatoolbox", "tiatoolbox"]
 
-        if (sawSources && inSources && !sourceWritten) {
-            out.append(sourceLine).append(System.lineSeparator());
-        } else if (!sawSources) {
-            out.append(System.lineSeparator())
-                    .append("[tool.uv.sources]").append(System.lineSeparator())
-                    .append(sourceLine).append(System.lineSeparator());
-        }
-
-        return out.toString();
-    }
-
-    private static boolean isTomlKey(String line, String key) {
-        var trimmed = line.trim();
-        if (!trimmed.startsWith(key) || trimmed.length() == key.length()) {
-            return false;
-        }
-        var rest = trimmed.substring(key.length());
-        return rest.startsWith("=")
-                || (!rest.isEmpty() && Character.isWhitespace(rest.charAt(0))
-                && rest.trim().startsWith("="));
+                [tool.uv.sources]
+                qupath-tiatoolbox = { path = "./sidecar" }
+                tiatoolbox = { path = %s%s }
+                """.formatted(tomlString(tiatoolboxSource.toString()),
+                        options.editableLocalClone() ? ", editable = true" : "");
     }
 
     private static String tomlString(String value) {
-        var out = new StringBuilder(value.length() + 2);
-        out.append('"');
-        for (int i = 0; i < value.length(); i++) {
-            var c = value.charAt(i);
-            switch (c) {
-                case '\\' -> out.append("\\\\");
-                case '"' -> out.append("\\\"");
-                case '\b' -> out.append("\\b");
-                case '\t' -> out.append("\\t");
-                case '\n' -> out.append("\\n");
-                case '\f' -> out.append("\\f");
-                case '\r' -> out.append("\\r");
-                default -> {
-                    if (c < 0x20) {
-                        out.append(String.format("\\u%04x", (int)c));
-                    } else {
-                        out.append(c);
-                    }
-                }
-            }
-        }
-        out.append('"');
-        return out.toString();
-    }
-
-    private static String pythonString(String value) {
         var out = new StringBuilder(value.length() + 2);
         out.append('"');
         for (int i = 0; i < value.length(); i++) {

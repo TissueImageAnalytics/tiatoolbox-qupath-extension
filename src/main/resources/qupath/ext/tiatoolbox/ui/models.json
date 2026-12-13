@@ -4,16 +4,17 @@
     "engine": "patch_predictor",
     "task": "Patch classification",
     "description": "Colorectal tissue type classification (9 classes) at 0.5 mpp, 224x224 patches.",
+    "keywords": ["tissue", "colorectal", "colon", "bowel", "tumour", "tumor", "stroma", "h&e"],
     "classes": [
-      "Adipose",
       "Ignore*",
+      "Normal mucosa",
       "Necrosis",
-      "Immune cells",
+      "Tumor",
+      "Adipose",
       "Mucus",
       "Smooth muscle",
-      "Normal mucosa",
       "Stroma",
-      "Tumor"
+      "Immune cells"
     ]
   },
   {
@@ -21,6 +22,7 @@
     "engine": "patch_predictor",
     "task": "Patch classification",
     "description": "PatchCamelyon binary metastasis classification (tumor vs. negative) at 1.0 mpp, 96x96 patches.",
+    "keywords": ["lymph node", "metastasis", "breast", "tumour", "tumor", "camelyon"],
     "classes": ["Negative", "Tumor"]
   },
   {
@@ -28,6 +30,7 @@
     "engine": "patch_predictor",
     "task": "Patch classification",
     "description": "IDaRS microsatellite-instability biomarker prediction (colorectal); 224x224 patches at 1.0 mpp.",
+    "keywords": ["biomarker", "microsatellite", "colorectal", "colon", "bowel"],
     "classes": ["MSS", "MSI"]
   },
   {
@@ -35,6 +38,7 @@
     "engine": "semantic_segmentor",
     "task": "Semantic segmentation",
     "description": "Tissue mask (foreground/background) at ~2.0 mpp.",
+    "keywords": ["tissue detection", "foreground", "mask"],
     "classes": ["Background", "Tissue"]
   },
   {
@@ -42,27 +46,31 @@
     "engine": "semantic_segmentor",
     "task": "Semantic segmentation",
     "description": "Breast cancer tissue region segmentation (BCSS); 5-class FCN-ResNet50/UNet on H&E at 0.25 mpp, 1024x1024 patches.",
+    "keywords": ["breast", "tissue", "region", "tumour", "tumor", "stroma", "inflammatory", "necrosis"],
     "classes": ["Tumour", "Stroma", "Inflammatory", "Necrosis", "Others"]
   },
   {
     "name": "efficientunet-tissue_mask",
     "engine": "semantic_segmentor",
     "task": "Semantic segmentation",
-    "description": "EfficientUNet tissue/background mask; newer/cleaner alternative to fcn-tissue_mask.",
-    "classes": ["Tissue"]
+    "description": "EfficientUNet tissue and background segmentation at 8 mpp.",
+    "keywords": ["tissue detection", "foreground", "mask"],
+    "classes": ["Background", "Tissue"]
   },
   {
     "name": "grandqc_tissue_detection",
     "engine": "semantic_segmentor",
     "task": "Semantic segmentation",
-    "description": "GrandQC tissue detection; high-precision tissue vs. background (Dice 0.957).",
-    "classes": ["Tissue", "Background"]
+    "description": "GrandQC tissue and background segmentation at 10 mpp.",
+    "keywords": ["tissue detection", "quality control", "qc", "foreground", "mask"],
+    "classes": ["Background", "Tissue"]
   },
   {
     "name": "hovernet_fast-pannuke",
     "engine": "multi_task_segmentor",
     "task": "Nucleus instance segmentation",
-    "description": "HoVerNet trained on PanNuke; nucleus polygons + 6 type classes.",
+    "description": "HoVerNet trained on PanNuke. Each detection outlines one nucleus.",
+    "keywords": ["nuclei", "nucleus", "cell", "cells", "tumour", "tumor", "immune", "inflammatory", "lymphocyte"],
     "classes": [
       "Background",
       "Tumor",
@@ -76,14 +84,16 @@
     "name": "hovernetplus-oed",
     "engine": "multi_task_segmentor",
     "task": "Nucleus instance segmentation",
-    "description": "HoVerNetPlus trained on OED; nuclei + epithelial layer segmentation at 0.5 mpp.",
+    "description": "HoVerNetPlus trained on OED at 0.5 mpp. Outputs nucleus outlines as detections and epithelial layers as annotations.",
+    "keywords": ["nuclei", "nucleus", "cell", "cells", "oral", "dysplasia", "epithelium", "layer"],
     "classes": ["Background", "Other", "Epithelial"]
   },
   {
     "name": "KongNet_Det_MIDOG_1",
     "engine": "nucleus_detector",
     "task": "Nucleus detection",
-    "description": "KongNet mitotic-figure detector trained on MIDOG; H&E, ~0.25 mpp. Outputs point detections.",
+    "description": "KongNet mitotic-figure detector trained on MIDOG H&E at 0.5 mpp. Outputs point detections.",
+    "keywords": ["nuclei", "nucleus", "cell", "cells", "mitosis", "mitoses", "mitotic"],
     "classes": ["Mitotic figure"]
   },
   {
@@ -91,6 +101,7 @@
     "engine": "nucleus_detector",
     "task": "Nucleus detection",
     "description": "KongNet immune-cell detector trained on MONKEY (PAS-stained kidney biopsies) at 0.25 mpp. Outputs point detections.",
+    "keywords": ["nuclei", "nucleus", "cell", "cells", "kidney", "renal", "immune", "pas"],
     "classes": ["Inflammatory", "Lymphocyte", "Monocyte"]
   },
   {
@@ -98,6 +109,7 @@
     "engine": "nucleus_detector",
     "task": "Nucleus detection",
     "description": "KongNet trained on CoNIC; 6-class nucleus detection in colorectal H&E at 0.5 mpp. Outputs point detections.",
+    "keywords": ["nuclei", "nucleus", "cell", "cells", "colorectal", "colon", "bowel", "immune"],
     "classes": ["Neutrophil", "Epithelial", "Lymphocyte", "Plasma", "Eosinophil", "Connective"]
   },
   {
@@ -105,6 +117,7 @@
     "engine": "nucleus_detector",
     "task": "Nucleus detection",
     "description": "KongNet trained on PanNuke; 5-class nucleus detection across 19 tissue types at 0.25 mpp. Outputs point detections.",
+    "keywords": ["nuclei", "nucleus", "cell", "cells", "tumour", "tumor", "immune"],
     "classes": ["Neoplastic", "Inflammatory", "Connective", "Dead", "Epithelial"]
   },
   {
@@ -112,6 +125,7 @@
     "engine": "nucleus_detector",
     "task": "Nucleus detection",
     "description": "KongNet PUMA Track 1 (melanoma H&E); 3-class nucleus detection. Outputs point detections.",
+    "keywords": ["nuclei", "nucleus", "cell", "cells", "melanoma", "skin", "tumour", "tumor", "immune"],
     "classes": ["Tumour cell", "Lymphocyte", "Other cell"]
   },
   {
@@ -119,6 +133,7 @@
     "engine": "nucleus_detector",
     "task": "Nucleus detection",
     "description": "KongNet PUMA Track 2 (melanoma H&E); 10-class nucleus detection. Outputs point detections.",
+    "keywords": ["nuclei", "nucleus", "cell", "cells", "melanoma", "skin", "tumour", "tumor", "immune"],
     "classes": [
       "Tumour cell",
       "Lymphocyte",
@@ -137,6 +152,7 @@
     "engine": "nucleus_detector",
     "task": "Nucleus detection",
     "description": "MapDe nucleus detector trained on CoNIC. Single-class point detections.",
+    "keywords": ["nuclei", "nucleus", "cell", "cells", "colorectal", "colon", "bowel"],
     "classes": ["Nucleus"]
   },
   {
@@ -144,6 +160,7 @@
     "engine": "nucleus_detector",
     "task": "Nucleus detection",
     "description": "MapDe nucleus detector trained on CRCHisto. Single-class point detections.",
+    "keywords": ["nuclei", "nucleus", "cell", "cells", "colorectal", "colon", "bowel"],
     "classes": ["Nucleus"]
   }
 ]

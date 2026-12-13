@@ -20,9 +20,27 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install --upgrade pip
-      - run: pip install --group test
-      - run: pytest
+      - run: python -m pip install uv==0.11.15
+      - name: Check runtime dependencies at the supported platform targets
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          cp -R . ../runtime/sidecar
+          uv lock --project ../runtime --quiet
+          # Only the bundled sidecar and TIAToolbox itself should need source builds.
+          for target in x86_64-manylinux_2_35 x86_64-manylinux_2_39 x86_64-pc-windows-msvc aarch64-apple-darwin; do
+            echo "Checking $target"
+            uv sync --project ../runtime --frozen --dry-run --quiet --python-platform "$target" \
+              --no-build --no-install-package tiatoolbox --no-install-package qupath-tiatoolbox
+          done
+      - name: Test training and inference with the bundled runtime template
+        run: |
+          # Use CPU PyTorch wheels for CI while keeping the installer's TIAToolbox release.
+          sed -i 's|/whl/cu[0-9]*|/whl/cpu|' ../runtime/pyproject.toml
+          uv sync --project ../runtime
+          uv pip install --python ../runtime/.venv/bin/python --group test
+          ../runtime/.venv/bin/python -I -X utf8 -c 'from tiatoolbox.models.training import load_trained_model'
+          ../runtime/.venv/bin/python -I -X utf8 -m pytest
 
   java:
     runs-on: ubuntu-latest
