@@ -20,6 +20,15 @@ class InferenceResponseTest {
         assertTrue(resp.ok());
         assertEquals(List.of("/tmp/a.geojson", "/tmp/b.geojson"), resp.geojson());
         assertNull(resp.message());
+        assertNull(resp.geometry());
+    }
+
+    @Test
+    void readsGeometryCountsEvenForEmptyExports() {
+        var resp = InferenceResponse.fromJson("""
+                {"status":"ok","geojson":[],"geometry":{"kept":0,"repaired":0,"dropped":13}}
+                """);
+        assertEquals(new InferenceResponse.Geometry(0, 0, 13), resp.geometry());
     }
 
     @Test

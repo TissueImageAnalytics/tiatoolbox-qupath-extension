@@ -2,6 +2,7 @@ package qupath.ext.tiatoolbox.install;
 
 import qupath.lib.gui.prefs.PathPrefs;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Locale;
@@ -71,10 +72,24 @@ public final class RuntimePaths {
         return venvDir().resolve(isWindows() ? "Scripts/python.exe" : "bin/python");
     }
 
-    /** Installed runtime Python, or {@code null} if the runtime is not ready. */
+    /** Written only after uv sync and verification of both workflows succeed. */
+    static Path readyFile() {
+        return venvDir().resolve(".qupath-tiatoolbox-ready");
+    }
+
+    /** A previous release's Python executable alone is not a usable runtime. */
     public static Path installedPython() {
         var python = venvPython();
-        return Files.isExecutable(python) ? python : null;
+        return Files.isExecutable(python) && isCurrent(readyFile()) ? python : null;
+    }
+
+    static boolean isCurrent(Path marker) {
+        try {
+            return Files.isRegularFile(marker)
+                    && Files.readString(marker).equals(RuntimeInstaller.runtimeMarker());
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     /**
@@ -90,6 +105,6 @@ public final class RuntimePaths {
     }
 
     static boolean isWindows() {
-        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows");
     }
 }

@@ -1,0 +1,96 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  preflight:
+    if: github.repository == 'TissueImageAnalytics/tiatoolbox-qupath-extension' && !github.event.deleted
+    runs-on: ubuntu-latest
+    outputs:
+      jar: ${{ steps.version.outputs.jar }}
+    steps:
+      - name: Check catalog credentials are configured
+        env:
+          HAS_TOKEN: ${{ secrets.CATALOG_TOKEN != '' }}
+        run: |
+          if [[ "$HAS_TOKEN" != true ]]; then
+            echo "::error::Set CATALOG_TOKEN with Contents write access to TissueImageAnalytics/qupath-catalog."
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check the tag matches the extension version
+        id: version
+        run: |
+          version=$(sed -nE 's/^[[:space:]]*version = "([^"]+)".*/\1/p' build.gradle.kts)
+          if [[ -z "$version" || "$TAG" != "v$version" ]]; then
+            echo "::error::Tag $TAG does not match extension version $version"
+            exit 1
+          fi
+          echo "jar=qupath-extension-tiatoolbox-$version.jar" >> "$GITHUB_OUTPUT"
+
+  tests:
+    needs: preflight
+    uses: ./.github/workflows/tests.yml
+    with:
+      release_jar: ${{ needs.preflight.outputs.jar }}
+
+  publish:
+    needs: [preflight, tests]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-jar
+      - name: Publish the tested JAR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          JAR: ${{ needs.preflight.outputs.jar }}
+        run: |
+          test -s "$JAR"
+          if gh release view "$TAG" --json url; then
+            echo "Release already exists. The catalog job will check the published JAR."
+          else
+            gh release create "$TAG" "$JAR" --verify-tag --title "$TAG" --generate-notes
+          fi
+
+  # A failed catalog push can be retried independently of publishing.
+  catalog:
+    needs: [preflight, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: TissueImageAnalytics/qupath-catalog
+          token: ${{ secrets.CATALOG_TOKEN }}
+          path: catalog
+      - name: Verify the published asset and update catalog.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JAR: ${{ needs.preflight.outputs.jar }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" | python3 .github/scripts/update_catalog.py
+      - name: Push the catalog update
+        working-directory: catalog
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add catalog.json
+          git diff --cached --quiet && exit 0
+          git commit -m "Add tiatoolbox-qupath-extension $TAG"
+          git push

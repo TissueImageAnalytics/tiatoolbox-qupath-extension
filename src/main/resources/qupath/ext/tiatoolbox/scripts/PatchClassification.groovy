@@ -15,7 +15,7 @@ import qupath.ext.tiatoolbox.TIAToolbox
 
 int added = TIAToolbox.builder()
         .model("resnet18-kather100k")
-        .device("cpu")            // "cpu" | "cuda" | "mps"
+        .device("auto")           // "auto" | "cpu" | "cuda" | "mps"
         .batchSize(8)
         .build()
         .run()

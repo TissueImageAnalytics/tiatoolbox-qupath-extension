@@ -32,6 +32,20 @@ class ModelInfoTest {
     }
 
     @Test
+    void keywordsFindModelsByCommonSynonyms() {
+        var models = ModelInfo.loadBundled();
+        for (var model : models) {
+            assertNotNull(model.keywords(), () -> "keywords missing for " + model.name());
+        }
+        long nucleusModels = models.stream().filter(m -> m.task().startsWith("Nucleus")).count();
+        for (var word : List.of("nuclei", "nucleus", "cell")) {
+            assertEquals(nucleusModels, models.stream()
+                    .filter(m -> m.task().startsWith("Nucleus") && m.searchText().contains(word)).count(), word);
+        }
+        assertTrue(models.stream().filter(m -> m.searchText().contains("tumour")).count() >= 5);
+    }
+
+    @Test
     void toStringCombinesNameAndTask() {
         var model = new ModelInfo("resnet18-kather100k", "patch_predictor",
                 "Patch classification", "desc", List.of());

@@ -26,7 +26,7 @@
 
 <VBox xmlns="http://javafx.com/javafx" xmlns:fx="http://javafx.com/fxml/1"
       fx:controller="qupath.ext.tiatoolbox.ui.TIAController"
-      spacing="10.0" prefWidth="480.0">
+      spacing="10.0" prefWidth="540.0">
     <padding><Insets top="14" right="14" bottom="14" left="14"/></padding>
 
     <!-- Title row: small logo inline before the extension name. -->
@@ -85,7 +85,7 @@
         </Button>
     </HBox>
 
-    <Label fx:id="modelDescription" wrapText="true" minHeight="36.0"/>
+    <Label fx:id="modelDescription" wrapText="true" minHeight="-Infinity" prefHeight="112.0"/>
 
     <GridPane hgap="8.0" vgap="6.0">
         <columnConstraints>
@@ -114,7 +114,9 @@
 
         <CheckBox fx:id="autoMaskCheckBox" text="%ui.auto-mask"
                   selected="true"
-                  GridPane.rowIndex="2" GridPane.columnIndex="0" GridPane.columnSpan="3"/>
+                  GridPane.rowIndex="2" GridPane.columnIndex="0" GridPane.columnSpan="3">
+            <tooltip><Tooltip text="%ui.auto-mask.tip" wrapText="true" maxWidth="330"/></tooltip>
+        </CheckBox>
     </GridPane>
 
     <!-- Run-on scope. -->
@@ -123,9 +125,26 @@
         <fx:define><ToggleGroup fx:id="scopeGroup"/></fx:define>
         <RadioButton fx:id="scopeCurrent" text="%ui.scope.current"
                      selected="true" toggleGroup="$scopeGroup"/>
+        <RadioButton fx:id="scopeSelected" text="%ui.scope.selected" toggleGroup="$scopeGroup">
+            <tooltip><Tooltip text="%ui.scope.selected-tip" wrapText="true" maxWidth="320"/></tooltip>
+        </RadioButton>
         <RadioButton fx:id="scopeProject" text="%ui.scope.project"
                      toggleGroup="$scopeGroup"/>
     </HBox>
+
+    <VBox fx:id="regionOptions" spacing="6" visible="false">
+        <HBox spacing="8" alignment="CENTER_LEFT">
+            <Label text="%ui.region.area"/>
+            <Spinner fx:id="minArea" editable="true" prefWidth="100">
+                <tooltip><Tooltip text="%ui.region.area-tip" wrapText="true" maxWidth="320"/></tooltip>
+            </Spinner>
+            <Label text="%ui.region.holes"/>
+            <Spinner fx:id="minHole" editable="true" prefWidth="100">
+                <tooltip><Tooltip text="%ui.region.holes-tip" wrapText="true" maxWidth="320"/></tooltip>
+            </Spinner>
+        </HBox>
+        <CheckBox fx:id="mergeRegions" text="%ui.region.merge"/>
+    </VBox>
 
     <!-- Device + Batch size, inline (no Additional Options pane). -->
     <GridPane hgap="8.0" vgap="6.0">
@@ -139,7 +158,9 @@
 
         <Label text="%ui.device" GridPane.rowIndex="0" GridPane.columnIndex="0"/>
         <ChoiceBox fx:id="deviceChoice" maxWidth="Infinity"
-                   GridPane.rowIndex="0" GridPane.columnIndex="1"/>
+                   GridPane.rowIndex="0" GridPane.columnIndex="1">
+            <tooltip><Tooltip text="%ui.device-hint"/></tooltip>
+        </ChoiceBox>
         <Label text="%ui.batch-size" GridPane.rowIndex="0" GridPane.columnIndex="2"/>
         <Spinner fx:id="batchSpinner" editable="true" prefWidth="80.0"
                  GridPane.rowIndex="0" GridPane.columnIndex="3">
@@ -148,10 +169,11 @@
     </GridPane>
 
     <VBox spacing="4.0">
-        <Label fx:id="statusLabel" text="%ui.status.idle"/>
+        <Label fx:id="statusLabel" text="%ui.status.idle" wrapText="true"
+               minHeight="48" alignment="BOTTOM_LEFT" maxWidth="Infinity"/>
         <ProgressBar fx:id="progressBar" maxWidth="Infinity" progress="0.0"/>
         <Hyperlink fx:id="resultsLink" text="%ui.results.open" onAction="#onOpenResults"
-                   visible="false" managed="false">
+                   visible="false" maxWidth="Infinity">
             <tooltip><Tooltip text="%ui.results.open-tip"/></tooltip>
         </Hyperlink>
     </VBox>
