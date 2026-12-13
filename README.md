@@ -77,15 +77,12 @@ checks that training and inference both load.
    validation settings below. Learning rate, seed, training stride and the
    other settings that rarely need changing are under **Advanced options**.
    Use a different run name for each experiment.
-4. Click **Review data…** to sample the saved annotations. The window stays on
-   **Setup** while it samples, then shows the training and validation image
-   counts, eligible patches per class, the model's class IDs, the device
-   training will use, and warnings for classes that are missing, have few
-   patches or are strongly imbalanced.
-   Classification and balanced segmentation count patches by dominant class.
-   Capped segmentation counts each class present, so totals can overlap.
-   When unannotated pixels are ignored, at least two classes must occur in
-   the training masks. A small region counts even if it never dominates a patch.
+4. Click **Review data…** to sample the saved annotations. Select a class in
+   the review table to see real patches. Toggle **Show overlay** to compare
+   the highlighted annotation with the underlying tissue. Hover over an
+   example for its image name and position. Check the training and validation
+   counts, excluded images and any warnings. Expand **Training details and class IDs** for
+   the class mapping and training device.
 5. Choose **Start training** or **Back to setup**. Going back keeps the
    exported annotations and sampling summary. Each run has its own folder under
    `<project>/tiatoolbox-training/`. Keep `model_config.yaml` and
@@ -130,8 +127,9 @@ include worker startup.
 
 #### Classes and unlabelled regions
 
-The class list counts saved area annotations and preserves full class names,
-including parent classes. QuPath's ignored classes start unchecked. Use
+The class list counts saved areas and how many project images contain them.
+It preserves full class names, including parent classes. QuPath's ignored
+classes start unchecked. Use
 **Refresh** after saving edits. **Review data** checks open images for unsaved
 changes to the selected area annotations. Changes to image names or image type
 alone do not block training. Tagged TIAToolbox predictions are excluded by
@@ -152,21 +150,55 @@ class. With one selected class this mode is always used, and the model learns
 that class against everything else. Only selected annotations are exported.
 Unclassified annotations do not erase overlapping selected annotations.
 
+#### Reading the sample review
+
+Examples come from eligible grid patches before jitter, augmentation or
+balancing. The review shows up to two training patches and one validation
+patch per class, with a limit of 24 thumbnails across the project. The
+selection uses its own seeded random stream and leaves training unchanged.
+The run folder keeps the coverage summary. Thumbnail images are only held
+in memory during review.
+
+- **Patch classification** assigns one class to each patch. **Mean cover**
+  shows how much of the patch that class covers on average. The cyan overlay
+  shows its annotated area. If a class has training patches both below and
+  above the 50% threshold, the review tries to show one of each. A low
+  percentage can indicate that most of the tissue is unrelated to the label.
+- **Semantic segmentation** counts every patch containing the class in its
+  final mask. The cyan overlay shows that class after resolving overlaps.
+  **Pixel share** is measured across all sampled pixels in that split,
+  including ignored or background pixels in the denominator. Overlapping
+  patches count separately. With **Balance classes**, the number in brackets
+  shows how often the class dominates a patch. A small class can contribute
+  to training even if it never dominates. When ignoring unlabelled pixels,
+  at least two classes must occur in the training masks.
+
 #### Sampling and validation
 
-- **Split metadata key** can name a project image metadata field such as
-  `split`. Give each participating image the value `train` or `val`.
-  Missing or unrecognised values stop the run. Leave the key blank for a
-  seeded random split by image.
-  Entries referencing the same source file stay together. Conflicting
-  metadata for those entries stops the run.
-  **Validation (%)** specifies the percentage held out (0–90). Enter `20` for
-  20%. Zero trains on all images in random split mode.
-- **Group metadata key** can name a patient, case or source identifier such
-  as `patient_id`. Supply an ID on every participating image. IDs are trimmed
+- **Split defined by** uses **Random split** unless QuPath's own split is
+  detected. To create one, choose **Classify → Training images → Split project
+  train/validation/test…**. In the training window click **Refresh**. The
+  extension preselects **Train/Validation/Test type** when it first appears.
+  Switching to another split ignores QuPath's assignments and can bring test
+  images back into training.
+- For a **fixed split**, use QuPath's field or a custom image metadata field.
+  Use `Train` for training, `Val` or `Validation` for validation, and `Test` or
+  `None` to exclude an image from the class list, sampling and training.
+  Capitalisation and surrounding whitespace do not matter. The dropdown lists
+  fields with at least one `Train` and no unknown nonblank values. Missing
+  values are checked when reviewing images with selected annotations. Click
+  **Refresh** after editing metadata.
+- With **Random split**, **Validation (%)** holds out 0–90% of images or
+  groups. The default is 20%. Zero trains on all participating images.
+  Entries referencing the same source file stay together.
+- **Keep together by** defaults to **Image only**. Choose a patient, case
+  or source field such as `patient_id` to hold out related images together.
+  Supply an ID on every participating image. IDs are trimmed
   and case-sensitive. Random splitting holds out whole groups, so the image
   percentage can differ from the requested percentage. With an explicit split,
-  the extension rejects groups assigned to both training and validation.
+  the extension rejects groups shared between training and validation and
+  checks for matching IDs on test images. QuPath's split command assigns
+  images independently, so check patient IDs before training.
 - **Cap per class per slide** samples up to the requested number for each
   class on each training image. The validation cap is one quarter of this
   number, with a minimum of one.
@@ -310,9 +342,15 @@ or hide them.
 
 #### Interpreting the results
 
+Nucleus detectors such as KongNet and MapDe create one QuPath point detection
+per prediction. HoVerNet and HoVerNet+ create polygon detections that outline
+individual nuclei. These models do not estimate whole-cell boundaries. Use
+**Show detections** to toggle the nuclei. HoVerNet+ also produces epithelial
+layer annotations, which you can show or hide separately.
+
 Try one representative image before a large segmentation batch. A fragmented
 mask can produce thousands of contours. The status line reports progress through
-prediction batches, tracing each class and saving annotations.
+prediction batches, tracing each class and saving predictions.
 
 Trained Efficient U-Net models now use TIAToolbox's native decision rule.
 Earlier builds applied an extra confidence threshold and smoothed the mask,
@@ -486,7 +524,9 @@ until the interpreter changes, the runtime is reinstalled or QuPath exits.
 When `TIAToolbox.train(request, listener)` runs, the sidecar converts
 project GeoJSON to annotation stores, samples labelled
 patches, then calls `listener.confirmTraining(previewJson)`. The default
-implementation accepts the sample for unattended scripts. Returning false
+implementation accepts the sample for unattended scripts. Listeners can
+opt in to thumbnail data by returning true from `wantsTrainingExamples()`.
+Returning false from the confirmation callback
 stops before fitting. After approval the prepared dataset goes directly to
 the TIAToolbox trainer with a `ModelExport`.
 
@@ -562,7 +602,8 @@ as in the batch script to check open viewers and save the results.
         ├── compact_unet.py                  # inference-only centre crop
         ├── runners.py                       # engine dispatch
         ├── semantic.py                      # merge overlapping tiles and export semantic labels
-        └── training.py                      # sampling, training and model export
+        ├── training.py                      # sampling, training and model export
+        └── training_preview.py              # coverage and in-memory patch examples
 ```
 
 ### Wire protocol

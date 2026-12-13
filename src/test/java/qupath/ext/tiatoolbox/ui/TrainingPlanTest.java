@@ -48,15 +48,29 @@ class TrainingPlanTest {
     }
 
     @Test
+    void splitChoicesUseValuesAcrossTheProjectAndLeaveGroupingFieldsAvailable() {
+        var fields = TrainingPlan.metadataFields(List.of(
+                Map.of("cohort", " TRAIN ", "case", "A", "bad", "train", "constant", "none",
+                        TrainingPlan.QUPATH_SPLIT, "Train", "partial", "Train"),
+                Map.of("cohort", "Val", "case", "B", "bad", "typo", "constant", "test",
+                        TrainingPlan.QUPATH_SPLIT, "Validation", "partial", " "),
+                Map.of(TrainingPlan.QUPATH_SPLIT, "Test", "validation only", "val"),
+                Map.of(TrainingPlan.QUPATH_SPLIT, "None")));
+        assertEquals(List.of("cohort", "partial", TrainingPlan.QUPATH_SPLIT), fields.splits());
+        assertTrue(fields.groups().containsAll(List.of("case", "bad", "constant", "validation only")));
+        assertTrue(TrainingPlan.metadataFields(List.of(Map.of())).splits().isEmpty());
+    }
+
+    @Test
     void explicitSplitOverridesSeedAndFractionAndKeepsImageOrder() {
-        var inputs = List.of(image("first", " Val "), image("second", "TRAIN"));
-        assertEquals(List.of("val", "train"), TrainingPlan.split(inputs, "group", 0, 1, true));
-        assertEquals(List.of("val", "train"), TrainingPlan.split(inputs, "group", 0.9, 4, false));
+        var inputs = List.of(image("first", " Val "), image("second", "TRAIN"), image("third", " Validation "));
+        assertEquals(List.of("val", "train", "val"), TrainingPlan.split(inputs, "group", 0, 1, true));
+        assertEquals(List.of("val", "train", "val"), TrainingPlan.split(inputs, "group", 0.9, 4, false));
     }
 
     @Test
     void missingAndUnknownMetadataIdentifyTheOffendingImageAndKey() {
-        for (String value : new String[]{null, " ", "test"}) {
+        for (String value : new String[]{null, " ", "vaildation"}) {
             var inputs = List.of(image("one", "train"), image("two", value));
             var error = assertThrows(IllegalArgumentException.class,
                     () -> TrainingPlan.split(inputs, "my-split", 0.5, 1, false));
@@ -133,24 +147,6 @@ class TrainingPlanTest {
                 () -> TrainingPlan.split(inputs, "", "patient", 0.2, 7, false));
         assertEquals(List.of("train", "train"),
                 TrainingPlan.split(inputs, "", "patient", 0, 7, false));
-    }
-
-    @Test
-    void segmentationTilesOverlapByAnEighthLikeThePythonExport() {
-        // Python: output - max(1, output // 8).
-        assertEquals(224, TrainingPlan.predictionStride(256));
-        assertEquals(448, TrainingPlan.predictionStride(512));
-        assertEquals(84, TrainingPlan.predictionStride(96));
-        assertEquals(1, TrainingPlan.predictionStride(2));
-    }
-
-    @Test
-    void predictionHintDescribesTheExportedTilingNotTheTrainingStride() {
-        assertEquals("Predictions use 256 px tiles that overlap by 32 px. Averaging the overlap helps "
-                + "reduce visible seams.", TrainingPlan.predictionHint(true, 256, 0));
-        assertTrue(TrainingPlan.predictionHint(true, 128, 16).startsWith("Predictions use 96 px tiles that overlap by 12 px."));
-        assertTrue(TrainingPlan.predictionHint(false, 224, 0).contains("224 px patches side by side, without overlap"));
-        assertTrue(TrainingPlan.predictionHint(true, 128, 64).isEmpty());
     }
 
     @Test

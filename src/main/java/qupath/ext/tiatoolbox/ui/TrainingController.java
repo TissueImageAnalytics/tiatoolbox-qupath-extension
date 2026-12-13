@@ -1,6 +1,7 @@
 package qupath.ext.tiatoolbox.ui;
 
 import javafx.application.Platform;
+import javafx.beans.binding.Bindings;
 import javafx.beans.property.BooleanProperty;
 import javafx.beans.property.ReadOnlyObjectProperty;
 import javafx.beans.property.SimpleBooleanProperty;
@@ -80,12 +81,9 @@ public class TrainingController {
     @FXML private FlowPane classBox;
     @FXML private Label classHint;
     @FXML private Label taskHint;
-    @FXML private Label predictionHint;
     @FXML private CheckBox includePredictionsCheck;
-    @FXML private TextField groupKeyField;
-    @FXML private Node segmentationOptions;
+    @FXML private ChoiceBox<String> groupKeyField;
     @FXML private CheckBox backgroundCheck;
-    @FXML private Label backgroundHint;
     @FXML private Node compactOptions;
     @FXML private Spinner<Integer> marginSpinner;
     @FXML private Label marginHint;
@@ -100,7 +98,8 @@ public class TrainingController {
     @FXML private Spinner<Integer> maxPatchesSpinner;
     @FXML private Spinner<Integer> seedSpinner;
     @FXML private Spinner<Double> validationSpinner;
-    @FXML private TextField splitKeyField;
+    @FXML private ChoiceBox<String> splitKeyField;
+    @FXML private Label splitHint;
     @FXML private ChoiceBox<String> samplingChoice;
     @FXML private Label minFractionLabel;
     @FXML private Spinner<Double> minFractionSpinner;
@@ -137,11 +136,13 @@ public class TrainingController {
     private String validationMonitor = "dice";
     private final TrainingHistoryReader historyReader = new TrainingHistoryReader();
     private boolean refreshAfterTraining;
+    private boolean refreshingMetadata;
+    private TrainingProject.ImageSelection scannedImages;
     private final ChangeListener<Project<BufferedImage>> projectListener = (obs, old, project) -> {
         selections.clear();
         includePredictionsCheck.setSelected(false);
         if (currentTask == null) {
-            refreshProjectClasses();
+            refreshProjectClasses(true);
         } else {
             refreshAfterTraining = true;
         }
@@ -162,7 +163,7 @@ public class TrainingController {
         }
         projectProperty = property;
         projectProperty.addListener(projectListener);
-        refreshProjectClasses();
+        refreshProjectClasses(true);
     }
 
     @FXML
@@ -172,6 +173,7 @@ public class TrainingController {
         cancelButton.visibleProperty().bind(cancelButton.disableProperty().not());
         progressBar.visibleProperty().bind(cancelButton.visibleProperty());
         classHint.managedProperty().bind(classHint.textProperty().isNotEmpty());
+        classBox.managedProperty().bind(Bindings.isNotEmpty(classBox.getChildren()));
         includePredictionsCheck.visibleProperty().bind(includePredictionsCheck.disableProperty().not());
         includePredictionsCheck.managedProperty().bind(includePredictionsCheck.visibleProperty());
         statusLabel.visibleProperty().bind(setupTab.selectedProperty().or(statusLabel.textProperty().isNotEmpty()));
@@ -224,7 +226,6 @@ public class TrainingController {
         backboneChoice.valueProperty().addListener((obs, old, backbone) -> {
             var factory = (SpinnerValueFactory.IntegerSpinnerValueFactory) patchSizeSpinner.getValueFactory();
             factory.setAmountToStepBy(COMPACT_UNET.equals(backbone) ? 8 : isSegmentation() ? 32 : 16);
-            updatePredictionHint();
         });
 
         setChoices(samplingChoice, "capped", "balanced");
@@ -240,29 +241,33 @@ public class TrainingController {
         for (var node : List.of(samplesLabel, samplesSpinner, balancedHint)) node.visibleProperty().bind(balanced);
         minFractionLabel.visibleProperty().bind(minFraction);
         minFractionSpinner.visibleProperty().bind(minFraction);
-        for (var node : List.of(segmentationOptions, compactOptions, samplesLabel, samplesSpinner, balancedHint,
+        for (var node : List.of(backgroundCheck, compactOptions, samplesLabel, samplesSpinner, balancedHint,
                 minFractionLabel, minFractionSpinner)) {
             node.managedProperty().bind(node.visibleProperty());
         }
         compactOptions.visibleProperty().bind(backboneChoice.valueProperty().isEqualTo(COMPACT_UNET));
         maxPatchesSpinner.disableProperty().bind(balanced);
-        splitKeyField.textProperty().addListener((obs, old, key) -> {
-            validationSpinner.setDisable(!key.isBlank());
+        configureMetadata(splitKeyField, "training.split-prompt");
+        configureMetadata(groupKeyField, "training.group-prompt");
+        splitKeyField.valueProperty().addListener((obs, old, key) -> {
+            validationSpinner.setDisable(key != null && !key.isEmpty());
             updateMonitor();
+            if (!refreshingMetadata && key != null) scanClasses(false);
         });
         validationSpinner.valueProperty().addListener((obs, old, value) -> updateMonitor());
         backgroundCheck.selectedProperty().addListener((obs, old, selected) -> {
-            if (!syncingBackground) backgroundChosen = selected;
+            if (syncingBackground) return;
+            backgroundChosen = selected;
             updateTrainAvailability();
         });
         includePredictionsCheck.selectedProperty().addListener((obs, old, selected) -> showClasses());
         patchSizeSpinner.valueProperty().addListener((obs, old, size) -> {
             if (strideLinked) strideSpinner.getValueFactory().setValue(size);
-            updatePredictionHint();
+            updateMarginHint();
         });
         strideSpinner.valueProperty().addListener((obs, old, stride) ->
                 strideLinked = stride.equals(patchSizeSpinner.getValue()));
-        marginSpinner.valueProperty().addListener((obs, old, margin) -> updatePredictionHint());
+        marginSpinner.valueProperty().addListener((obs, old, margin) -> updateMarginHint());
         updateTaskOptions();
     }
 
@@ -286,20 +291,17 @@ public class TrainingController {
         choice.getSelectionModel().selectFirst();
     }
 
-    private void updatePredictionHint() {
-        var backbone = backboneChoice.getValue();
-        if (backbone == null) return;
-        int size = patchSizeSpinner.getValue();
-        int margin = COMPACT_UNET.equals(backbone) ? marginSpinner.getValue() : 0;
-        int output = size - 2 * margin;
+    private void updateMarginHint() {
+        int margin = marginSpinner.getValue();
+        int output = patchSizeSpinner.getValue() - 2 * margin;
+        marginHint.setVisible(margin > 0);
         marginHint.setText(output > 0 ? MessageFormat.format(RES.getString("training.margin-hint"), output)
                 : RES.getString("training.error.margin"));
-        predictionHint.setText(TrainingPlan.predictionHint(isSegmentation(), size, margin));
     }
 
     @FXML
     private void onRefresh() {
-        refreshProjectClasses();
+        refreshProjectClasses(false);
     }
 
     @FXML
@@ -371,17 +373,73 @@ public class TrainingController {
         th.start();
     }
 
-    private void refreshProjectClasses() {
+    private static void configureMetadata(ChoiceBox<String> choice, String prompt) {
+        choice.setConverter(new StringConverter<>() {
+            @Override public String toString(String value) {
+                if (value == null || value.isEmpty()) return RES.getString(prompt);
+                return choice.getItems().contains(value) ? value
+                        : MessageFormat.format(RES.getString("training.metadata-missing"), value);
+            }
+
+            @Override public String fromString(String text) { return text; }
+        });
+        choice.getItems().add("");
+        choice.setValue("");
+    }
+
+    private static void updateMetadata(ChoiceBox<String> field, List<String> keys, String selected) {
+        field.getItems().setAll("");
+        field.getItems().addAll(keys);
+        // Never silently change to a random split or drop a grouping key on refresh.
+        field.setValue(selected);
+        field.setDisable(keys.isEmpty() && selected.isEmpty());
+    }
+
+    private void refreshProjectClasses(boolean newProject) {
+        var project = projectProperty.get();
+        var fields = TrainingPlan.metadataFields(project == null ? List.of() : project.getImageList().stream()
+                .map(entry -> entry.getMetadata()).toList());
+        var split = newProject ? "" : splitKeyField.getValue();
+        boolean detected = fields.groups().contains(TrainingPlan.QUPATH_SPLIT);
+        if (detected && split.isEmpty() && (newProject || !scannedImages.hasQuPathSplit())) {
+            split = TrainingPlan.QUPATH_SPLIT;
+        }
+        refreshingMetadata = true;
+        try {
+            updateMetadata(splitKeyField, fields.splits(), split);
+            updateMetadata(groupKeyField, fields.groups(), newProject ? "" : groupKeyField.getValue());
+        } finally {
+            refreshingMetadata = false;
+        }
+        scanClasses(true);
+    }
+
+    private String splitHintKey(String key, boolean nativeSplit) {
+        if (!splitKeyField.getItems().contains(key)) return "training.split-unavailable";
+        if (nativeSplit && !TrainingPlan.QUPATH_SPLIT.equals(key)) return "training.split-override";
+        if (groupKeyField.isDisable()) return "training.no-metadata";
+        if (splitKeyField.isDisable()) return "training.no-split";
+        return key.isEmpty() ? "training.split-random" : "training.split-fixed";
+    }
+
+    private void scanClasses(boolean refresh) {
+        var project = projectProperty.get();
+        var key = splitKeyField.getValue();
+        var images = TrainingProject.select(project == null ? List.of() : project.getImageList(), key);
+        splitHint.setText(RES.getString(splitHintKey(key, images.hasQuPathSplit())));
+        boolean unchanged = scannedImages != null && images.included().equals(scannedImages.included());
+        scannedImages = images;
+        if (!refresh && unchanged) return;
         if (scanTask != null) {
             scanTask.cancel(false);
             scanTask = null;
         }
         classCounts = Map.of();
         classBox.getChildren().clear();
+        syncBackgroundOption();
         includePredictionsCheck.setDisable(true);
         trainButton.setDisable(true);
         classHint.setText("");
-        var project = projectProperty.get();
         if (project == null) {
             projectLabel.setText(RES.getString("training.no-project"));
             statusLabel.setText(RES.getString("training.project-required"));
@@ -389,10 +447,9 @@ public class TrainingController {
             return;
         }
         projectLabel.setText(project.getName());
-        var entries = List.copyOf(project.getImageList());
         var scan = new Task<Map<String, TrainingProject.Counts>>() {
             @Override protected Map<String, TrainingProject.Counts> call() throws Exception {
-                return TrainingProject.scan(entries, this::isCancelled);
+                return TrainingProject.scan(images.included(), this::isCancelled);
             }
         };
         scanTask = scan;
@@ -425,7 +482,8 @@ public class TrainingController {
             if (total == 0) return;
             var cb = new CheckBox(name);
             cb.setMnemonicParsing(false);
-            cb.setGraphic(new Label("(" + total + ")"));
+            cb.setGraphic(new Label(MessageFormat.format(RES.getString("training.class-count"),
+                    total, counts.images(includePredictionsCheck.isSelected()))));
             cb.setContentDisplay(ContentDisplay.RIGHT);
             cb.setSelected(selections.getOrDefault(name, !counts.ignored()));
             cb.selectedProperty().addListener((obs, old, selected) -> {
@@ -439,8 +497,8 @@ public class TrainingController {
 
     private void updateMonitor() {
         if (!monitorChoice.isDisable()) validationMonitor = monitorChoice.getValue();
-        boolean canChoose = isSegmentation()
-                && (validationSpinner.getValue() > 0 || !splitKeyField.getText().isBlank());
+        boolean fixedSplit = splitKeyField.getValue() != null && !splitKeyField.getValue().isEmpty();
+        boolean canChoose = isSegmentation() && (validationSpinner.getValue() > 0 || fixedSplit);
         monitorChoice.setDisable(!canChoose);
         monitorChoice.setValue(canChoose ? validationMonitor : "loss");
     }
@@ -448,8 +506,6 @@ public class TrainingController {
     private void updateTaskOptions() {
         boolean segmentation = isSegmentation();
         segmentationTask.set(segmentation);
-        taskHint.setText(RES.getString(segmentation ? "training.task.pixel-hint" : "training.task.patch-hint"));
-        segmentationOptions.setVisible(segmentation);
         updateMonitor();
         minFractionSpinner.getValueFactory().setValue(segmentation ? 0.05 : 0.5);
         if (segmentation) {
@@ -465,7 +521,7 @@ public class TrainingController {
             ));
         }
         backboneChoice.getSelectionModel().selectFirst();
-        updatePredictionHint();
+        updateMarginHint();
         updateTrainAvailability();
     }
 
@@ -480,27 +536,32 @@ public class TrainingController {
         String issue = classIssue(mapping);
         if (!issue.isEmpty()) throw new IllegalStateException(RES.getString(issue));
         var options = trainingOptions();
+        var images = TrainingProject.select(project.getImageList(), options.split_metadata_key());
+        if (!images.equals(scannedImages)) {
+            refreshProjectClasses(false);
+            throw new IllegalStateException(RES.getString("training.error.split-changed"));
+        }
         var openImages = new ArrayList<TrainingProject.OpenImage>();
         if (qupath != null) {
             for (var viewer : qupath.getAllViewers()) {
                 var data = viewer.getImageData();
                 if (data == null || !data.isChanged()) continue;
                 var entry = project.getEntry(data);
-                if (entry != null) {
+                if (entry != null && images.included().contains(entry)) {
                     var objects = TrainingProject.filteredAnnotations(data.getHierarchy().getAnnotationObjects(),
                             mapping.keySet(), options.include_predictions());
                     openImages.add(new TrainingProject.OpenImage(entry, TrainingProject.annotationSnapshot(objects)));
                 }
             }
         }
-        return new TrainingProject.Settings(selectedTaskType(), List.copyOf(project.getImageList()), mapping,
+        return new TrainingProject.Settings(selectedTaskType(), images, mapping,
                 parseBackbone(backboneChoice.getValue()), options, resolveRunDirectory(), List.copyOf(openImages));
     }
 
     private Options trainingOptions() {
         boolean compact = COMPACT_UNET.equals(backboneChoice.getValue());
         boolean balanced = "balanced".equals(samplingChoice.getValue());
-        var splitKey = splitKeyField.getText().trim();
+        var splitKey = splitKeyField.getValue();
         for (var spinner : List.of(epochsSpinner, batchSpinner, patchSizeSpinner, strideSpinner,
                 mppSpinner, seedSpinner, jitterSpinner, workersSpinner)) {
             TrainingNumber.commit(spinner);
@@ -527,7 +588,7 @@ public class TrainingController {
                         seedSpinner.getValue(), workersSpinner.getValue(), 10),
                 new Options.Patches(patchSizeSpinner.getValue(), strideSpinner.getValue(), mppSpinner.getValue(), margin),
                 new Options.Validation(splitKey.isEmpty() ? validationSpinner.getValue() / 100.0 : 0.0,
-                        splitKey, groupKeyField.getText().trim()),
+                        splitKey, groupKeyField.getValue()),
                 new Options.Labels(ignoreUnlabelled(), includePredictionsCheck.isSelected()),
                 new Options.Sampling(samplingChoice.getValue(), maxPatchesSpinner.getValue(), 0.01,
                         minFraction ? minFractionSpinner.getValue() : 0.0, samplesSpinner.getValue()),
@@ -567,23 +628,34 @@ public class TrainingController {
      * class selected, force Background on, but restore the user's choice afterwards.
      */
     private void syncBackgroundOption() {
+        if (!isSegmentation()) {
+            taskHint.setText(RES.getString("training.task.patch-hint"));
+            backgroundCheck.setVisible(false);
+            return;
+        }
         long selected = classBox.getChildren().stream()
                 .filter(node -> node instanceof CheckBox box && box.isSelected())
                 .count();
-        boolean single = selected < 2;
+        backgroundCheck.setVisible(selected > 0);
+        boolean single = selected == 1;
         syncingBackground = true;
         backgroundCheck.setSelected(single || backgroundChosen);
         syncingBackground = false;
         backgroundCheck.setDisable(single);
-        backgroundHint.setText(RES.getString(single ? "training.background-single"
-                : backgroundCheck.isSelected() ? "training.background-hint" : "training.background-ignore"));
+        var hint = RES.getString("training.task.pixel-hint");
+        if (selected > 0) {
+            hint += " " + RES.getString(single ? "training.background-single"
+                    : backgroundChosen ? "training.background-hint" : "training.background-ignore");
+        }
+        taskHint.setText(hint);
     }
 
     private String classIssue(Map<String, Integer> mapping) {
-        if (classBox.getChildren().isEmpty()) return "training.error.no-areas";
+        if (classBox.getChildren().isEmpty())
+            return classCounts.isEmpty() ? "training.error.no-areas" : "training.error.only-predictions";
+        if (isSegmentation() && mapping.isEmpty()) return "training.error.classes.segmentation";
         if (isSegmentation() && !ignoreUnlabelled()) {
             if (mapping.containsKey("Background")) return "training.error.background";
-            if (mapping.isEmpty()) return "training.error.classes.segmentation";
         } else if (mapping.size() < 2) {
             return "training.error.classes";
         }
@@ -697,6 +769,8 @@ public class TrainingController {
                 return stopping;
             }
 
+            @Override public boolean wantsTrainingExamples() { return true; }
+
             @Override public boolean confirmTraining(String previewJson) {
                 if (stopping) return false;
                 var preview = TrainingPreview.parse(previewJson);
@@ -708,7 +782,7 @@ public class TrainingController {
                         owner = stage.getOwner();
                         if (owner == null || !owner.isShowing()) return false;
                     }
-                    if (!preview.confirm(owner, request)) return false;
+                    if (!preview.confirm(owner, request, settings.images())) return false;
                     reviewed = true;
                     showResults(settings.directory(), true);
                     return true;
@@ -792,7 +866,7 @@ public class TrainingController {
             currentTask = null;
             if (refreshAfterTraining) {
                 refreshAfterTraining = false;
-                refreshProjectClasses();
+                refreshProjectClasses(true);
                 return;
             }
         }

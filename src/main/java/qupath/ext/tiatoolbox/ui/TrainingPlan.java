@@ -4,6 +4,7 @@ import java.nio.file.Path;
 import java.text.MessageFormat;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -18,6 +19,43 @@ final class TrainingPlan {
             ResourceBundle.getBundle("qupath.ext.tiatoolbox.ui.strings");
 
     private TrainingPlan() {}
+
+    // Written by QuPath's SplitProjectTrainingCommand (an optional extension).
+    static final String QUPATH_SPLIT = "Train/Validation/Test type";
+
+    static String splitValue(String value) {
+        if (value == null) return "";
+        return switch (value.strip().toLowerCase(Locale.ROOT)) {
+            case "train" -> "train";
+            case "val", "validation" -> "val";
+            case "test" -> "test";
+            case "none" -> "none";
+            default -> "";
+        };
+    }
+
+    record MetadataFields(List<String> splits, List<String> groups) {}
+
+    /** Inspect only populated metadata. Missing values matter only on participating images. */
+    static MetadataFields metadataFields(List<Map<String, String>> metadata) {
+        var keys = new HashSet<String>();
+        var training = new HashSet<String>();
+        var invalid = new HashSet<String>();
+        for (var row : metadata) {
+            row.forEach((key, value) -> {
+                if (key.isBlank()) return;
+                keys.add(key);
+                if (value == null || value.isBlank() || invalid.contains(key)) return;
+                switch (splitValue(value)) {
+                    case "train" -> training.add(key);
+                    case "" -> invalid.add(key);
+                }
+            });
+        }
+        var groups = keys.stream().sorted(String.CASE_INSENSITIVE_ORDER).toList();
+        var splits = groups.stream().filter(k -> training.contains(k) && !invalid.contains(k)).toList();
+        return new MetadataFields(splits, groups);
+    }
 
     static Map<String, Integer> classMapping(List<String> selected, List<String> projectOrder,
                                              boolean segmentation, boolean ignoreUnlabelled) {
@@ -74,11 +112,11 @@ final class TrainingPlan {
                 continue;
             }
             var value = input.metadataValue();
-            var split = value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
+            var split = splitValue(value);
             if (!split.equals("train") && !split.equals("val")) {
                 throw new IllegalArgumentException(MessageFormat.format(
                         RES.getString("training.error.split-value"), input.imageName(), key,
-                        split.isBlank() ? RES.getString("training.split.missing") : value));
+                        value == null || value.isBlank() ? RES.getString("training.split.missing") : value));
             }
             var previous = assignments.putIfAbsent(group, split);
             if (previous != null && !previous.equals(split)) {
@@ -104,26 +142,6 @@ final class TrainingPlan {
             throw new IllegalArgumentException(RES.getString("training.error.split-dice"));
         }
         return inputs.stream().map(input -> assignments.get(sourceGroups.get(input.source()))).toList();
-    }
-
-    /**
-     * Step between segmentation prediction tiles, overlapping by about an eighth.
-     * Must match {@code qupath_tiatoolbox.training.prediction_stride}.
-     */
-    static int predictionStride(int outputSize) {
-        return outputSize - Math.max(1, outputSize / 8);
-    }
-
-    /**
-     * Describe the tiling saved in the model's IO configuration. The training
-     * stride only spaces the training patches, so it plays no part here.
-     */
-    static String predictionHint(boolean segmentation, int size, int margin) {
-        if (!segmentation) return MessageFormat.format(RES.getString("training.prediction-patches"), size);
-        int output = size - 2 * margin;
-        if (output <= 0) return "";
-        return MessageFormat.format(RES.getString("training.prediction-tiles"),
-                output, output - predictionStride(output));
     }
 
     static void validateEfficientPatch(int patchSize) {

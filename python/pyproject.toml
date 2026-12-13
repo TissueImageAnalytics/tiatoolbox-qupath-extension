@@ -11,6 +11,7 @@ requires-python = ">=3.12,<3.15"
 license = { text = "Apache-2.0" }
 authors = [{ name = "tiatoolbox-qupath-extension contributors" }]
 dependencies = [
+    "ijson>=3.3",
     "py4j>=0.10.9.7",
     "PyYAML>=6",
     # The managed runtime selects the TIAToolbox build for both workflows.

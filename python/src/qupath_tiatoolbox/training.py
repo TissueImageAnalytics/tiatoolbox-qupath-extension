@@ -49,6 +49,7 @@ from torch.utils.data import DataLoader, Subset
 from .calibration import pixel_size, reader_kwargs, valid_mpp
 from .devices import describe, resolve_device
 from .log_config import configure_worker
+from .training_preview import PatchStats, patch_examples
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +86,8 @@ class _TrainingData:
     train_counts: Counter[int]
     val_counts: Counter[int]
     # Balanced counts describe dominance. Masks may contain additional labels.
-    mask_labels: dict[str, set[int]] | None = None
+    train_stats: PatchStats | None = None
+    val_stats: PatchStats | None = None
 
     def preview(
         self, class_mapping: dict[str, int], *, segmentation: bool, ignore_unlabelled: bool = False
@@ -100,10 +102,10 @@ class _TrainingData:
             )
         balanced = self.sampler is not None
         warnings = []
-        for split, counts in (("training", train), ("validation", val)):
+        for split, counts, stats in (("training", train, self.train_stats), ("validation", val, self.val_stats)):
             if split == "validation" and self.val is None:
                 continue
-            labels = self.mask_labels[split] if self.mask_labels is not None else {
+            labels = stats.counts if stats is not None else {
                 class_mapping[name] for name, count in counts.items() if count
             }
             missing = ", ".join(name for name, label in class_mapping.items() if label not in labels)
@@ -115,23 +117,29 @@ class _TrainingData:
                 )
             if missing:
                 warnings.append(f"No {split} patches for {missing}.")
-            if segmentation and balanced:
+            if segmentation and balanced and split == "training":
                 minority = ", ".join(
                     name for name, count in counts.items() if not count and class_mapping[name] in labels
                 )
                 if minority:
                     warnings.append(
-                        f"No {split} patches are dominated by {minority}. "
-                        "These labels are present in smaller regions."
+                        f"No training patches are dominated by {minority}. "
+                        "The masks contain these labels, but balancing cannot target them directly."
                     )
         few = {name: count for name, count in train.items() if 0 < count < _FEW_PATCHES}
         if few:
             listed = ", ".join(f"{name} ({count})" for name, count in few.items())
-            warnings.append(
-                f"Few training patches for {listed}. The model may not learn "
-                f"{'this class' if len(few) == 1 else 'these classes'} reliably. "
-                "Add annotations or use a smaller patch size."
-            )
+            if balanced and segmentation:
+                warnings.append(
+                    f"Few training patches have these dominant labels — {listed}. "
+                    "Balancing may repeat the same patches often."
+                )
+            else:
+                warnings.append(
+                    f"Few training patches for {listed}. The model may not learn "
+                    f"{'this class' if len(few) == 1 else 'these classes'} reliably. "
+                    "Add annotations or use a smaller patch size."
+                )
         present = {name: count for name, count in train.items() if count}
         if not balanced and len(present) > 1:
             largest = max(present, key=present.__getitem__)
@@ -144,6 +152,10 @@ class _TrainingData:
         return {
             "train_counts": train,
             "val_counts": val,
+            "train_coverage": self.train_stats.summary(class_mapping, len(self.train), segmentation)
+            if self.train_stats else {},
+            "val_coverage": self.val_stats.summary(class_mapping, len(self.val), segmentation)
+            if self.val_stats and self.val is not None else {},
             "train_samples": len(self.train),
             "val_samples": 0 if self.val is None else len(self.val),
             "draws": len(self.sampler) if balanced else len(self.train),
@@ -413,8 +425,19 @@ def run_training(
         for warning in preview["warnings"]:
             logger.warning(warning)
         confirm = getattr(listener, "confirmTraining", None)
-        if confirm is not None and not confirm(json.dumps(preview)):
-            raise TrainingCancelled("Training cancelled at the patch preview.")
+        if confirm is not None:
+            # Only the interactive dialog needs images. Keep them out of the run
+            # configuration and release the payload before training starts.
+            review = preview
+            if getattr(listener, "wantsTrainingExamples", lambda: False)() is True:
+                _safe_status(listener, "Reading example patches…")
+                review = dict(preview, examples=patch_examples(
+                    data, slides, class_mapping, partial(_check_cancelled, cancel_event)
+                ))
+            _check_cancelled(cancel_event)
+            if not confirm(json.dumps(review)):
+                raise TrainingCancelled("Training cancelled at the patch preview.")
+            del review
         _check_cancelled(cancel_event)
         return _fit_model(model, export, data, config, listener, cancel_event)
     finally:
@@ -568,6 +591,16 @@ def _class_mapping(
     return {name: index + first_index for index, name in enumerate(classes)}
 
 
+class _MeasuredCoverage(CoverageClassTargetBuilder):
+    """Use TIAToolbox's own winning fraction, including its exact/rasterized distinction."""
+
+    def _class_coverages(self, annotations, patch_bounds, output_shape):
+        areas = super()._class_coverages(annotations, patch_bounds, output_shape)
+        self.winning_fraction = max(areas.values(), default=0.0)
+        self.single_class = len(areas) == 1
+        return areas
+
+
 def _target_builder(
     task_type: str,
     class_mapping: dict[str, int],
@@ -579,7 +612,7 @@ def _target_builder(
             class_property="class",
             default_label=255 if options.get("ignore_unlabelled") else 0,
         )
-    return CoverageClassTargetBuilder(
+    return _MeasuredCoverage(
         class_mapping=class_mapping,
         class_property="class",
         default_label=-100,
@@ -851,17 +884,18 @@ def _check_slides(
     )
 
 
-class _ProgressCoverageBuilder(CoverageClassTargetBuilder):
+class _ProgressCoverageBuilder(_MeasuredCoverage):
     """Report the one-off grid scan. Only the ordinary task builder reaches workers."""
 
     def __init__(
         self, validation: np.ndarray, listener: Any, cancel_event: Any,
-        mask_builder: MaskTargetBuilder | None, **kwargs: Any,
+        mask_builder: MaskTargetBuilder | None, train_stats: PatchStats, val_stats: PatchStats, **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         self.validation = validation
         self.mask_builder = mask_builder
-        self.mask_labels: dict[str, set[int]] = {"training": set(), "validation": set()}
+        self.train_stats = train_stats
+        self.val_stats = val_stats
         self.total = len(validation)
         self.done = 0
         self.listener = listener
@@ -869,16 +903,19 @@ class _ProgressCoverageBuilder(CoverageClassTargetBuilder):
 
     def build_target(self, annotations, patch_bounds, output_shape) -> int:
         label = super().build_target(annotations, patch_bounds, output_shape)
-        if self.mask_builder is not None and label != self.default_label:
-            # compute_targets visits the grid in order. Only render masks that
-            # could establish a new class, using the annotations already queried.
-            seen = self.mask_labels["validation" if self.validation[self.done] else "training"]
-            if len(seen) < len(self.class_mapping) and any(
-                self.class_mapping.get(a.properties.get(self.class_property)) not in seen
-                for a in annotations.values()
-            ):
+        if label != self.default_label:
+            # compute_targets visits the grid in order. Use the same annotations
+            # to count final mask pixels, including small and nested classes.
+            stats = self.val_stats if self.validation[self.done] else self.train_stats
+            if self.mask_builder is None:
+                stats.record(self.done, label, self.winning_fraction)
+            elif self.single_class:
+                # With one class TIAToolbox's rasterized coverage already
+                # equals the foreground mask fraction. Avoid painting it twice.
+                stats.record(self.done, label, self.winning_fraction, mask=True)
+            else:
                 mask = self.mask_builder.build_target(annotations, patch_bounds, output_shape)
-                seen.update(int(i) for i in np.unique(mask) if i != self.mask_builder.default_label)
+                stats.record_mask(self.done, mask, self.mask_builder.default_label)
         return label
 
     def create_target(self, **kwargs: Any) -> int:
@@ -927,6 +964,8 @@ def _training_subsets(
     augmentation = options["augmentation"]
     transform = get_augmentation(augmentation) if augmentation != "none" else None
     has_validation = any(slide.split == "val" for slide in slides)
+    train_stats = PatchStats(int(options["seed"]), validation=False)
+    val_stats = PatchStats(int(options["seed"]), validation=True)
 
     def grid(indices: list[int]) -> SlideAnnotationPatchDataset:
         _check_cancelled(cancel_event)
@@ -958,6 +997,8 @@ def _training_subsets(
             listener,
             cancel_event,
             mask_builder,
+            train_stats,
+            val_stats,
             class_mapping=target_builder.class_mapping,
             class_property="class",
             min_fraction=float(options["min_fraction"]),
@@ -984,7 +1025,7 @@ def _training_subsets(
         )
         return _TrainingData(
             train, val, sampler, len(dataset), Counter(train_labels), Counter(dominant[val_indices]),
-            coverage.mask_labels if mask_builder is not None else None,
+            train_stats, val_stats,
         )
 
     def capped(split: str) -> tuple[Subset, Counter[int]]:
@@ -1003,6 +1044,7 @@ def _training_subsets(
             stores=paths,
             max_per_class_slide=max(1, cap // 4) if validation else cap,
             seed=int(options["seed"]) + int(validation),
+            stats=val_stats if validation else train_stats,
             listener=listener,
             cancel_event=cancel_event,
         )
@@ -1010,7 +1052,7 @@ def _training_subsets(
     train, train_counts = capped("train")
     val, val_counts = capped("val") if has_validation else (None, Counter())
     grid_size = len(train.dataset) + (len(val.dataset) if val else 0)
-    return _TrainingData(train, val, None, grid_size, train_counts, val_counts)
+    return _TrainingData(train, val, None, grid_size, train_counts, val_counts, train_stats, val_stats)
 
 
 def _capped_subset(
@@ -1020,6 +1062,7 @@ def _capped_subset(
     stores: list[Path],
     max_per_class_slide: int,
     seed: int,
+    stats: PatchStats,
     listener: Any,
     cancel_event: Any,
 ) -> tuple[Subset, Counter[int]]:
@@ -1080,6 +1123,10 @@ def _capped_subset(
                 if any(remaining[label] for label in matched):
                     selected.append(index)
                     counts.update(matched)
+                    if is_segmentation:
+                        stats.record_mask(index, target, builder.default_label)
+                    else:
+                        stats.record(index, target, builder.winning_fraction)
                     for label in matched:
                         remaining[label] = max(0, remaining[label] - 1)
 

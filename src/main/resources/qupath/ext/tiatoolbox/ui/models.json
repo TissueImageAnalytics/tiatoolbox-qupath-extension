@@ -69,7 +69,7 @@
     "name": "hovernet_fast-pannuke",
     "engine": "multi_task_segmentor",
     "task": "Nucleus instance segmentation",
-    "description": "HoVerNet trained on PanNuke; nucleus polygons + 6 type classes.",
+    "description": "HoVerNet trained on PanNuke. Each detection outlines one nucleus.",
     "keywords": ["nuclei", "nucleus", "cell", "cells", "tumour", "tumor", "immune", "inflammatory", "lymphocyte"],
     "classes": [
       "Background",
@@ -84,7 +84,7 @@
     "name": "hovernetplus-oed",
     "engine": "multi_task_segmentor",
     "task": "Nucleus instance segmentation",
-    "description": "HoVerNetPlus trained on OED; nuclei + epithelial layer segmentation at 0.5 mpp.",
+    "description": "HoVerNetPlus trained on OED at 0.5 mpp. Outputs nucleus outlines as detections and epithelial layers as annotations.",
     "keywords": ["nuclei", "nucleus", "cell", "cells", "oral", "dysplasia", "epithelium", "layer"],
     "classes": ["Background", "Other", "Epithelial"]
   },

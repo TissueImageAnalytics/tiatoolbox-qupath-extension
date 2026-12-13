@@ -151,6 +151,7 @@ class ResultImporterTest {
             assertEquals(2, result.dropped());
             var detection = result.objects().getFirst();
             assertTrue(detection.isDetection());
+            assertFalse(detection.isCell());
             var roi = detection.getROI();
             assertTrue(roi.getGeometry().isValid());
             assertEquals(16 * 12 - 4 * 4, roi.getArea());
@@ -223,7 +224,14 @@ class ResultImporterTest {
                         public void onStatus(String message) {}
                         public void onHeartbeat(int seconds) {}
                     });
-            var restored = PathIO.readObjects(saved.toFile()).stream().filter(PathObject::isCell).findFirst().orElseThrow();
+            var objects = PathIO.readObjects(saved.toFile());
+            assertEquals(2, objects.size());
+            var point = objects.stream().filter(o -> o.getROI().isPoint()).findFirst().orElseThrow();
+            assertTrue(point.isDetection());
+            assertFalse(point.isCell());
+            assertEquals(14, point.getROI().getCentroidX());
+            assertEquals(22, point.getROI().getCentroidY());
+            var restored = objects.stream().filter(PathObject::isCell).findFirst().orElseThrow();
             assertEquals(63, restored.getROI().getArea());
             assertEquals(11, restored.getROI().getBoundsX());
             assertEquals(21, restored.getROI().getBoundsY());

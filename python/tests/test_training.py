@@ -1,5 +1,7 @@
 """CPU integration tests for environments with the managed TIAToolbox installed."""
 
+import base64
+import io
 import json
 import os
 import pickle
@@ -697,6 +699,80 @@ def test_class_zero_is_foreground_when_unlabelled_is_ignored(tmp_path, tiny_slid
 
 
 @pytest.mark.parametrize("sampling", ["capped", "balanced"])
+@pytest.mark.parametrize("segmentation", [False, True])
+def test_patch_review_matches_training_grid_and_stays_out_of_files(tmp_path, tiny_slide, sampling, segmentation):
+    slides = [dict(tiny_slide, split=s, name=s + ".svs") for s in ("val", "train")]
+    request = {
+        "task_type": "semantic_segmentation" if segmentation else "patch_classification",
+        "model": {"model_type": "CompactUNet"} if segmentation else {"model_type": "CNNModel"},
+        "options": {
+            "patch_size": 64, "stride": 64, "mpp": 8, "seed": 11, "device": "cpu",
+            "augmentation": "light", "jitter": 4, "sampling": sampling, "ignore_unlabelled": segmentation,
+        },
+        "classes": ["Stroma", "Tumor"], "slides": slides, "output_dir": str(tmp_path),
+    }
+    listener = Mock()
+    listener.wantsTrainingExamples.return_value = True
+    listener.confirmTraining.return_value = False
+    with pytest.raises(training.TrainingCancelled, match="preview"):
+        training.run_training(request, listener=listener)
+    review = json.loads(listener.confirmTraining.call_args.args[0])
+    examples = review.pop("examples")
+    assert set(examples) == {"Stroma", "Tumor"}
+    assert json.loads((tmp_path / "training_config.json").read_text())["preview"] == review
+    assert not list(tmp_path.rglob("*.jpg")) and not list(tmp_path.rglob("*.png"))
+    for x, name in [(0, "Stroma"), (64, "Tumor")]:
+        coverage = review["train_coverage"][name]
+        assert coverage["patches"] == 2 and coverage["below_half"] == 0
+        assert coverage["fraction"] == pytest.approx(0.42 if segmentation else 0.84, abs=0.04)
+        assert sorted(item["split"] for item in examples[name]) == ["train", "train", "val"]
+        assert {item["y"] for item in examples[name] if item["split"] == "train"} == {0, 64}
+        for item in examples[name]:
+            assert item["slide"] == item["split"] + ".svs"
+            assert item["x"] == x and item["fraction"] > 0.8
+            image = Image.open(io.BytesIO(base64.b64decode(item["image"])))
+            overlay = Image.open(io.BytesIO(base64.b64decode(item["overlay"])))
+            assert image.size == overlay.size == (64, 64)
+            assert overlay.getpixel((0, 32))[3] == 0
+            assert 0 < overlay.getpixel((32, 32))[3] < 255
+
+
+def test_examples_cover_mixed_classification_quality_without_affecting_random_state():
+    import random
+
+    state = random.getstate()
+    runs = []
+    for _ in range(2):
+        stats = training.PatchStats(15, validation=False)
+        for index, fraction in enumerate([0.9] * 100 + [0.1, 0.4] + [0.7] * 30):
+            stats.record(index, 1, fraction)
+        runs.append(stats.examples)
+        assert stats.below_half[1] == 2
+        assert sorted(f < 0.5 for _, f in stats.examples[1]) == [False, True]
+    assert runs[0] == runs[1] and state == random.getstate()
+
+
+def test_review_is_bounded_and_cancellable(monkeypatch):
+    from types import SimpleNamespace
+    from qupath_tiatoolbox import training_preview
+
+    mapping = {f"Class {i}": i for i in range(40)}
+    stats = training.PatchStats(1, validation=False)
+    for label in mapping.values():
+        stats.record(label, label, 1.0)
+    dataset = Mock(sample_slide_indices=np.zeros(40, dtype=int))
+    data = SimpleNamespace(train=Mock(dataset=dataset), val=None, train_stats=stats, val_stats=None, sampler=None)
+    render = Mock(return_value={"slide": "image"})
+    monkeypatch.setattr(training_preview, "_thumbnail", render)
+    slides = [Mock(split="train")]
+    result = training.patch_examples(data, slides, mapping, lambda: None)
+    assert len(result) == render.call_count == 24
+    with pytest.raises(training.TrainingCancelled):
+        training.patch_examples(data, slides, mapping, Mock(side_effect=training.TrainingCancelled))
+    assert dataset.close.call_count == 2
+
+
+@pytest.mark.parametrize("sampling", ["capped", "balanced"])
 def test_segmentation_preview_distinguishes_presence_from_dominance(tmp_path, tiny_slide, sampling):
     path = Path(tiny_slide["geojson_path"])
     data = json.loads(path.read_text())
@@ -713,6 +789,9 @@ def test_segmentation_preview_distinguishes_presence_from_dominance(tmp_path, ti
     sampled = training._training_subsets(slides, stores, builder, None, options, None, None)
     preview = sampled.preview(classes, segmentation=True, ignore_unlabelled=True)
     assert preview["train_samples"] == 4
+    assert preview["train_coverage"]["Tumor"]["patches"] == 1
+    assert 0 < preview["train_coverage"]["Tumor"]["fraction"] < 0.02
+    assert preview["val_coverage"] == {}
     if sampling == "capped":
         assert preview["count_kind"] == "contains"
         assert preview["train_counts"] == {"Stroma": 4, "Tumor": 1}
@@ -723,7 +802,7 @@ def test_segmentation_preview_distinguishes_presence_from_dominance(tmp_path, ti
         assert preview["train_counts"] == {"Stroma": 4, "Tumor": 0}
         missing, few = preview["warnings"]
         assert "dominated by Tumor" in missing
-        assert few.startswith("Few training patches for Stroma (4).")
+        assert "dominant labels" in few and "Stroma (4)" in few
 
 
 def test_preview_flags_imbalance_only_without_balanced_sampling():

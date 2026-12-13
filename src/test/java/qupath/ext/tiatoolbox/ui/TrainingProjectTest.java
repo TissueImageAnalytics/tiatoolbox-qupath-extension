@@ -1,13 +1,19 @@
 package qupath.ext.tiatoolbox.ui;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import qupath.ext.tiatoolbox.core.ResultImporter;
+import qupath.lib.images.servers.ImageServerBuilder.DefaultImageServerBuilder;
 import qupath.lib.objects.PathObject;
 import qupath.lib.objects.PathObjects;
 import qupath.lib.objects.classes.PathClass;
+import qupath.lib.projects.Projects;
 import qupath.lib.regions.ImagePlane;
 import qupath.lib.roi.ROIs;
 
+import java.awt.image.BufferedImage;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Set;
@@ -18,6 +24,43 @@ class TrainingProjectTest {
     private static PathObject area(String name) {
         return PathObjects.createAnnotationObject(ROIs.createRectangleROI(
                 0, 0, 20, 25, ImagePlane.getDefaultPlane()), PathClass.fromString(name));
+    }
+
+    @Test
+    void fixedSplitExcludesHeldOutEntriesBeforeOpeningAnySlides(@TempDir Path dir) throws Exception {
+        var project = Projects.createProject(dir.toFile(), BufferedImage.class);
+        var labels = List.of("Train", "Validation", " tEst ", "NONE", "");
+        for (var label : labels) {
+            var entry = project.addImage(DefaultImageServerBuilder.createInstance(
+                    null, dir.resolve("missing-" + project.getImageList().size() + ".tif").toUri()));
+            if (!label.isEmpty()) entry.getMetadata().put(TrainingPlan.QUPATH_SPLIT, label);
+        }
+        var entries = project.getImageList();
+        var selection = TrainingProject.select(entries, TrainingPlan.QUPATH_SPLIT);
+        // Missing information must still be validated if the entry has selected annotations.
+        assertEquals(List.of(entries.get(0), entries.get(1), entries.get(4)), selection.included());
+        assertEquals(List.of(entries.get(2)), selection.test());
+        assertEquals(1, selection.unassigned());
+        assertEquals(2, selection.excluded());
+        var random = TrainingProject.select(entries, "");
+        assertTrue(random.hasQuPathSplit());
+        assertEquals(entries, random.included());
+    }
+
+    @Test
+    void rejectsTestOverlapBySourceOrKnownPatient(@TempDir Path dir) throws Exception {
+        var project = Projects.createProject(dir.toFile(), BufferedImage.class);
+        var file = Files.createFile(dir.resolve("test.tif")).toRealPath();
+        var entry = project.addImage(DefaultImageServerBuilder.createInstance(null, file.toUri()));
+        var sameFile = new TrainingPlan.SplitInput("duplicate", "train", file);
+        var otherFile = new TrainingPlan.SplitInput("other", "val", dir.resolve("other.tif"), "P1");
+        var test = List.of(entry);
+        assertThrows(IllegalArgumentException.class,
+                () -> TrainingProject.checkTestOverlap(test, List.of(sameFile), ""));
+        assertDoesNotThrow(() -> TrainingProject.checkTestOverlap(test, List.of(otherFile), "patient"));
+        entry.getMetadata().put("patient", " P1 ");
+        assertThrows(IllegalArgumentException.class,
+                () -> TrainingProject.checkTestOverlap(test, List.of(otherFile), "patient"));
     }
 
     @Test
@@ -53,6 +96,10 @@ class TrainingProjectTest {
         TrainingProject.countAreas(objects, counts);
         assertEquals(1, counts.get("Tumour").total(false));
         assertEquals(2, counts.get("Tumour").total(true));
+        assertEquals(1, counts.get("Tumour").images(true));
+        TrainingProject.countAreas(List.of(prediction), counts);
+        assertEquals(1, counts.get("Tumour").images(false));
+        assertEquals(2, counts.get("Tumour").images(true));
         assertEquals(List.of(manual), TrainingProject.filteredAnnotations(objects, Set.of("Tumour"), false));
         assertEquals(objects, TrainingProject.filteredAnnotations(objects, Set.of("Tumour"), true));
         assertTrue(TrainingProject.filteredAnnotations(objects, Set.of("Stroma"), true).isEmpty());
@@ -83,6 +130,19 @@ class TrainingProjectTest {
         assertNotEquals(saved, TrainingProject.annotationSnapshot(List.of(area("Stroma"))));
         assertNotEquals(saved, TrainingProject.annotationSnapshot(List.of(tumour, area("Tumour"))));
         assertNotEquals(saved, TrainingProject.annotationSnapshot(List.of()));
+    }
+
+    @Test
+    void readsCoverageSeparatelyFromSamplingWeightsAndShowsRarePixels() {
+        var preview = TrainingPreview.parse("""
+                {"train_counts":{"Stroma":10,"Tumour":0},"val_counts":{},"warnings":[],
+                 "train_coverage":{"Tumour":{"patches":3,"fraction":0.00002,"below_half":0}},
+                 "examples":{"Tumour":[{"slide":"Région","split":"train","x":3,"y":4,"fraction":0.001}]}}
+                """);
+        assertEquals(0, preview.train_counts().get("Tumour"));
+        assertEquals(3, preview.train_coverage().get("Tumour").patches());
+        assertTrue(TrainingPreview.percent(preview.train_coverage().get("Tumour").fraction()).startsWith("<"));
+        assertEquals("Région", preview.examples().get("Tumour").getFirst().slide());
     }
 
     @Test

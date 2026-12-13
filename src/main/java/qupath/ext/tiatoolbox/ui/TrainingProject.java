@@ -20,6 +20,7 @@ import java.text.MessageFormat;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.ResourceBundle;
@@ -36,12 +37,36 @@ final class TrainingProject {
 
     private TrainingProject() {}
 
-    record Settings(String taskType, List<ProjectImageEntry<BufferedImage>> images,
+    record Settings(String taskType, ImageSelection images,
                     Map<String, Integer> mapping, TrainingRequest.ModelSpec model,
                     TrainingRequest.Options options, Path directory, List<OpenImage> openImages) {}
 
     record OpenImage(ProjectImageEntry<BufferedImage> entry, Map<Area, Integer> annotations) {}
     record Area(String label, ROI roi) {}
+
+    record ImageSelection(List<ProjectImageEntry<BufferedImage>> included,
+                          List<ProjectImageEntry<BufferedImage>> test, int unassigned, boolean hasQuPathSplit) {
+        int excluded() { return test.size() + unassigned; }
+    }
+
+    /** Apply the chosen split before reading hierarchies, checking edits or opening slides. */
+    static ImageSelection select(List<ProjectImageEntry<BufferedImage>> entries, String key) {
+        boolean nativeSplit = entries.stream().anyMatch(entry ->
+                entry.getMetadata().containsKey(TrainingPlan.QUPATH_SPLIT));
+        if (key.isEmpty()) return new ImageSelection(List.copyOf(entries), List.of(), 0, nativeSplit);
+        var included = new ArrayList<ProjectImageEntry<BufferedImage>>();
+        var test = new ArrayList<ProjectImageEntry<BufferedImage>>();
+        int unassigned = 0;
+        for (var entry : entries) {
+            switch (TrainingPlan.splitValue(entry.getMetadata().get(key))) {
+                case "test" -> test.add(entry);
+                case "none" -> unassigned++;
+                // Missing or invalid values are checked after filtering by selected classes.
+                default -> included.add(entry);
+            }
+        }
+        return new ImageSelection(List.copyOf(included), List.copyOf(test), unassigned, nativeSplit);
+    }
 
     // QuPath can mark an image changed just by updating its display name. Compare
     // only training labels and shapes, retaining duplicates regardless of hierarchy order.
@@ -53,9 +78,13 @@ final class TrainingProject {
         return counts;
     }
 
-    record Counts(int annotations, int predictions, boolean ignored) {
+    record Counts(int annotations, int predictions, int manualImages, int allImages, boolean ignored) {
         int total(boolean includePredictions) {
             return annotations + (includePredictions ? predictions : 0);
+        }
+
+        int images(boolean includePredictions) {
+            return includePredictions ? allImages : manualImages;
         }
     }
 
@@ -70,15 +99,19 @@ final class TrainingProject {
     }
 
     static void countAreas(Collection<PathObject> objects, Map<String, Counts> classes) {
+        var manual = new HashSet<String>();
+        var all = new HashSet<String>();
         for (var obj : objects) {
             if (!classifiedArea(obj)) continue;
             var pc = obj.getPathClass();
             String name = pc.toString();
             var count = classes.get(name);
-            if (count == null) count = new Counts(0, 0, PathClassTools.isIgnoredClass(pc));
+            if (count == null) count = new Counts(0, 0, 0, 0, PathClassTools.isIgnoredClass(pc));
             boolean prediction = isPrediction(obj);
             classes.put(name, new Counts(count.annotations + (prediction ? 0 : 1),
-                    count.predictions + (prediction ? 1 : 0), count.ignored));
+                    count.predictions + (prediction ? 1 : 0),
+                    count.manualImages + (!prediction && manual.add(name) ? 1 : 0),
+                    count.allImages + (all.add(name) ? 1 : 0), count.ignored));
         }
     }
 
@@ -107,9 +140,9 @@ final class TrainingProject {
         var pendingSlides = new ArrayList<PendingSlide>();
         var patchSizeIssues = new ArrayList<String>();
         int index = 0;
-        for (var entry : settings.images()) {
+        for (var entry : settings.images().included()) {
             status.accept(MessageFormat.format(RES.getString("training.status.reading"),
-                    ++index, settings.images().size()));
+                    ++index, settings.images().included().size()));
             // Images without selected annotations are never opened, so a moved file
             // elsewhere in the project cannot stop training.
             var objects = filteredAnnotations(entry.readHierarchy().getAnnotationObjects(),
@@ -157,6 +190,7 @@ final class TrainingProject {
         // Without validation images, Python selects the best epoch by training loss
         // instead of validation Dice, and the review dialog says so.
         var splits = TrainingPlan.split(inputs, key, groupKey, options.validation_fraction(), options.seed(), false);
+        checkTestOverlap(settings.images().test(), inputs, groupKey);
 
         var runDir = settings.directory();
         var annotationDir = Files.createDirectories(runDir.resolve("annotations"));
@@ -183,6 +217,36 @@ final class TrainingProject {
         Files.writeString(runDir.resolve("training_request.json"),
                 request.toJson(), StandardCharsets.UTF_8);
         return request;
+    }
+
+    /** QuPath splits entries independently, so a test slide or patient can also appear in training. */
+    static void checkTestOverlap(List<ProjectImageEntry<BufferedImage>> test,
+                                 List<TrainingPlan.SplitInput> inputs, String groupKey) {
+        if (test.isEmpty()) return;
+        var files = new HashSet<Path>();
+        var groups = new HashSet<String>();
+        for (var entry : test) {
+            if (!groupKey.isEmpty()) {
+                var group = entry.getMetadata().get(groupKey);
+                if (group != null && !group.isBlank()) groups.add(group.trim());
+            }
+            for (var uri : entry.getServerBuilder().getURIs()) {
+                if (!"file".equalsIgnoreCase(uri.getScheme())) continue;
+                try {
+                    files.add(Path.of(uri).toRealPath());
+                } catch (java.io.IOException | IllegalArgumentException ignored) {
+                    // An unavailable test file need not be present to train.
+                }
+            }
+        }
+        for (var input : inputs) {
+            if (files.contains(input.source()))
+                throw new IllegalArgumentException(MessageFormat.format(
+                        RES.getString("training.error.test-file"), input.imageName()));
+            if (input.group() != null && groups.contains(input.group().trim()))
+                throw new IllegalArgumentException(MessageFormat.format(
+                        RES.getString("training.error.test-group"), groupKey, input.group()));
+        }
     }
 
     /** Name the image whose file cannot be opened, for example after it was moved. */

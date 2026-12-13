@@ -19,4 +19,4 @@ int added = TIAToolbox.builder()
         .build()
         .run()
 
-print "TIAToolbox: added ${added} nucleus objects to the hierarchy."
+print "TIAToolbox: added ${added} nucleus detections to the hierarchy."

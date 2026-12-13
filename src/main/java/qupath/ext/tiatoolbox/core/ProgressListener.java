@@ -15,6 +15,9 @@ public interface ProgressListener {
     /** Called once after sampling. Non-interactive scripts continue automatically. */
     default boolean confirmTraining(String previewJson) { return true; }
 
+    /** Include in-memory example images in the review callback only when requested. */
+    default boolean wantsTrainingExamples() { return false; }
+
     /** A stop request can arrive while this job is waiting to use the sidecar. */
     default boolean isCancelled() { return false; }
 

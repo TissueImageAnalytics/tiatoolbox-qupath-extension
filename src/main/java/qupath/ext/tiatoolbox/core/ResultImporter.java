@@ -160,7 +160,7 @@ public final class ResultImporter {
             writer.beginObject().name("type").value("FeatureCollection").name("features").beginArray();
             int i = 0;
             for (var obj : objects) {
-                if (i++ % 500 == 0) listener.onStatus("Saving annotations " + i + " of " + objects.size() + "…");
+                if (i++ % 500 == 0) listener.onStatus("Saving predictions " + i + " of " + objects.size() + "…");
                 checkCancelled(listener);
                 // Run tags belong to imported objects only. QuPath 0.7 also
                 // serializes duplicate metadata keys if those tags are present.

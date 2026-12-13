@@ -20,6 +20,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+import ijson
 import numpy as np
 
 from .calibration import pixel_size, reader_kwargs, valid_mpp
@@ -262,10 +263,16 @@ def run_engine(
     geojsons = _collect_geojson_paths(result, out_dir)
     logger.info("Engine produced %d GeoJSON file(s): %s", len(geojsons), geojsons)
 
-    if classes and "class_dict" not in run_kwargs:
-        on_status("Applying class labels…")
-        for p in geojsons:
-            _relabel_geojson_in_place(p, classes)
+    labels = classes if "class_dict" not in run_kwargs else None
+    for path in geojsons:
+        object_type = "detection" if engine == "nucleus_detector" else None
+        if engine == "multi_task_segmentor" and "nuclei_segmentation" in eng.tasks:
+            # TIAToolbox omits the task suffix for single-task models. For
+            # mixed outputs (HoVerNet+) keep epithelial layers as annotations.
+            nuclei = len(eng.tasks) == 1 or path.stem.endswith("_nuclei_segmentation")
+            object_type = "detection" if nuclei else "annotation"
+        if object_type or labels:
+            _prepare_geojson(path, None if object_type == "annotation" else labels, object_type, on_status)
 
     response: dict[str, Any] = {"geojson": [str(p) for p in geojsons]}
     if engine == "semantic_segmentor":
@@ -501,49 +508,51 @@ def _scale_bound_ceil(value: float, source_size: int, target_size: int) -> int:
     return min(target_size, max(0, scaled))
 
 
-def _relabel_geojson_in_place(path: Path, classes: Sequence[str]) -> None:
-    """Replace numeric ``properties.classification.name`` values with the
-    matching human-readable label from ``classes``.
-
-    QuPath looks up its built-in PathClasses (Tumor / Stroma / Immune cells / …)
-    by string name; without this rewrite every patch lands as a generic
-    ``Class N`` and uses tiatoolbox's tab10 colour, which is hard to tell apart
-    in the viewer.
-    """
+def _prepare_geojson(
+    path: Path, classes: Sequence[str] | None, object_type: str | None, on_status: Callable[[str], None]
+) -> None:
+    """Stream TIAToolbox's FeatureCollection, keeping only one nucleus at a time."""
+    on_status("Preparing predictions for QuPath…")
+    temp = path.with_suffix(path.suffix + ".tmp")
     try:
-        with path.open(encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, json.JSONDecodeError) as exc:
-        logger.warning("Could not re-label %s: %s", path, exc)
+        with path.open("rb") as source, temp.open("w", encoding="utf-8") as out:
+            out.write('{"type":"FeatureCollection","features":[')
+            for index, feature in enumerate(ijson.items(source, "features.item", use_float=True)):
+                if index:
+                    out.write(",")
+                    if index % 10000 == 0:
+                        on_status(f"Prepared {index:,} predictions for QuPath…")
+                # TIAToolbox 2.2.1 writes objectType on the feature. QuPath
+                # reads properties.objectType, falling back to the class in
+                # properties.type and then to an annotation.
+                if object_type:
+                    feature.pop("objectType", None)
+                    feature.setdefault("properties", {})["objectType"] = object_type
+                if classes:
+                    _relabel_feature(feature, classes)
+                out.write(json.dumps(feature, separators=(",", ":")))
+            out.write("]}")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _relabel_feature(feature: dict[str, Any], classes: Sequence[str]) -> None:
+    """Map numeric class IDs to QuPath class names, retaining the embedded RGB."""
+    props = feature.get("properties") or {}
+    cls = props.get("classification")
+    if not isinstance(cls, dict):
         return
-
-    features = data.get("features") or []
-    relabeled = 0
-    for feat in features:
-        props = feat.get("properties") or {}
-        cls = props.get("classification")
-        if not isinstance(cls, dict):
-            continue
-        name = cls.get("name")
-        idx = _class_index(name)
-        if idx is None:
-            idx = _class_index(props.get("class_value"))
-        if idx is None:
-            idx = _class_index(feat.get("class_value"))
-        if idx is not None and 0 <= idx < len(classes):
-            cls["name"] = classes[idx]
-            feat["name"] = classes[idx]
-            # Keep the embedded RGB so QuPath's GeoJSON parser remains
-            # happy; the Java importer overrides the colour with QuPath's
-            # built-in PathClass palette where one exists.
-            relabeled += 1
-        elif isinstance(name, str) and name in classes:
-            feat["name"] = name
-
-    if relabeled:
-        with path.open("w", encoding="utf-8") as fh:
-            json.dump(data, fh)
-        logger.info("Re-labelled %d/%d features in %s", relabeled, len(features), path)
+    name = cls.get("name")
+    idx = _class_index(name)
+    if idx is None:
+        idx = _class_index(props.get("class_value"))
+    if idx is None:
+        idx = _class_index(feature.get("class_value"))
+    if idx is not None and 0 <= idx < len(classes):
+        cls["name"] = feature["name"] = classes[idx]
+    elif isinstance(name, str) and name in classes:
+        feature["name"] = name
 
 
 def _class_index(value: Any) -> int | None:
