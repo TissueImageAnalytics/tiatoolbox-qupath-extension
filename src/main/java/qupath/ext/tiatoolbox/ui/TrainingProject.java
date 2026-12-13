@@ -5,7 +5,7 @@ import org.slf4j.LoggerFactory;
 import qupath.ext.tiatoolbox.core.ImageServerCoordinates;
 import qupath.ext.tiatoolbox.core.ResultImporter;
 import qupath.ext.tiatoolbox.core.TrainingRequest;
-import qupath.lib.images.ImageData;
+import qupath.lib.images.servers.ImageServer;
 import qupath.lib.io.PathIO;
 import qupath.lib.objects.PathObject;
 import qupath.lib.objects.classes.PathClassTools;
@@ -110,33 +110,37 @@ final class TrainingProject {
         for (var entry : settings.images()) {
             status.accept(MessageFormat.format(RES.getString("training.status.reading"),
                     ++index, settings.images().size()));
-            try (var imageData = entry.readImageData()) {
-                var objects = filteredAnnotations(imageData.getHierarchy().getAnnotationObjects(),
-                        settings.mapping().keySet(), options.include_predictions());
-                for (var open : settings.openImages()) {
-                    if (entry.equals(open.entry()) && !open.annotations().equals(annotationSnapshot(objects))) {
-                        throw new IllegalStateException(MessageFormat.format(
-                                RES.getString("training.error.unsaved"), entry.getImageName()));
-                    }
+            // Images without selected annotations are never opened, so a moved file
+            // elsewhere in the project cannot stop training.
+            var objects = filteredAnnotations(entry.readHierarchy().getAnnotationObjects(),
+                    settings.mapping().keySet(), options.include_predictions());
+            for (var open : settings.openImages()) {
+                if (entry.equals(open.entry()) && !open.annotations().equals(annotationSnapshot(objects))) {
+                    throw new IllegalStateException(MessageFormat.format(
+                            RES.getString("training.error.unsaved"), entry.getImageName()));
                 }
-                if (objects.isEmpty()) {
-                    continue;
-                }
-                var wsiPath = ImageServerCoordinates.sourcePath(imageData.getServer());
+            }
+            if (objects.isEmpty()) {
+                continue;
+            }
+            try (var server = openServer(entry)) {
+                var origin = ImageServerCoordinates.displayRegionInFullSlideCoordinates(server, entry.getImageName());
+                var wsiPath = ImageServerCoordinates.sourcePath(server);
                 if (wsiPath == null) {
                     logger.warn("Skipping {} because it has no local file path", entry.getImageName());
                     continue;
                 }
-                var issue = patchSizeIssue(entry.getImageName(), imageData, options.patch_size(), options.mpp());
+                var issue = patchSizeIssue(entry.getImageName(), server, options.patch_size(), options.mpp());
                 if (issue != null) {
                     patchSizeIssues.add(issue);
                 }
-                var origin = ImageServerCoordinates.displayOriginInFullSlideCoordinates(imageData.getServer());
-                pendingSlides.add(new PendingSlide(entry, wsiPath.toRealPath(), objects, origin.x(), origin.y()));
+                pendingSlides.add(new PendingSlide(entry, wsiPath.toRealPath(), objects, origin.x(), origin.y(),
+                        ImageServerCoordinates.pixelSizeMicrons(server)));
             }
         }
 
-        if (pendingSlides.size() < 2) {
+        // TrainingPlan enforces distinct images or groups when validation is requested.
+        if (pendingSlides.isEmpty()) {
             throw new IllegalStateException(RES.getString("training.error.slides"));
         }
         if (!patchSizeIssues.isEmpty()) {
@@ -150,8 +154,9 @@ final class TrainingProject {
                         key.isEmpty() ? null : slide.entry.getMetadata().get(key), slide.wsiPath,
                         groupKey.isEmpty() ? null : slide.entry.getMetadata().get(groupKey)))
                 .toList();
-        var splits = TrainingPlan.split(inputs, key, groupKey, options.validation_fraction(), options.seed(),
-                "dice".equals(options.monitor()));
+        // Without validation images, Python selects the best epoch by training loss
+        // instead of validation Dice, and the review dialog says so.
+        var splits = TrainingPlan.split(inputs, key, groupKey, options.validation_fraction(), options.seed(), false);
 
         var runDir = settings.directory();
         var annotationDir = Files.createDirectories(runDir.resolve("annotations"));
@@ -170,7 +175,7 @@ final class TrainingProject {
                     PathIO.GeoJsonExportOptions.EXCLUDE_MEASUREMENTS);
             slides.add(new TrainingRequest.Slide(
                     name, slide.wsiPath.toAbsolutePath().toString(), geojson.toAbsolutePath().toString(),
-                    splits.get(i), slide.originX, slide.originY));
+                    splits.get(i), slide.originX, slide.originY, slide.mpp));
         }
         var request = new TrainingRequest(
                 settings.taskType(), slides, selectedClasses, settings.mapping(), settings.model(),
@@ -180,12 +185,21 @@ final class TrainingProject {
         return request;
     }
 
+    /** Name the image whose file cannot be opened, for example after it was moved. */
+    private static ImageServer<BufferedImage> openServer(ProjectImageEntry<BufferedImage> entry) {
+        try {
+            return entry.getServerBuilder().build();
+        } catch (Exception e) {
+            throw new IllegalStateException(MessageFormat.format(RES.getString("training.error.open-image"),
+                    entry.getImageName(), e.getMessage()), e);
+        }
+    }
+
     private static String patchSizeIssue(
             String imageName,
-            ImageData<BufferedImage> imageData,
+            ImageServer<BufferedImage> server,
             int patchSize,
             double mpp) {
-        var server = imageData.getServer();
         var calibration = server.getPixelCalibration();
         if (calibration == null || !calibration.hasPixelSizeMicrons()) {
             return null;
@@ -238,7 +252,8 @@ final class TrainingProject {
             Path wsiPath,
             List<PathObject> objects,
             double originX,
-            double originY
+            double originY,
+            List<Double> mpp
     ) {}
 
 }

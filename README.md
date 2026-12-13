@@ -15,6 +15,8 @@ restart QuPath, then follow [Python setup](#python-setup).
 - The managed runtime targets Windows and Linux on x86-64, and macOS 13+
   on Apple Silicon. Training uses CUDA when available or CPU, including on
   Macs. TIAToolbox 2.2.1 training requires operations unsupported by MPS.
+  The bundled PyTorch runs on NVIDIA GPUs from the Turing generation
+  (GeForce RTX 20xx, T4) onwards; with an older GPU, **auto** uses the CPU.
 - JDK 21+ — only required to **build** the extension. End users do not need
   a JDK installed, QuPath ships its own JRE.
 
@@ -60,20 +62,30 @@ checks that training and inference both load.
 
 ### Train a model
 
-1. Save classified area annotations on at least two local images in a QuPath
-   project. Use files with pixel size information readable by TIAToolbox.
-   A calibration set only in QuPath is unavailable when Python reopens a slide.
+1. Save classified area annotations on local images in a QuPath project.
+   Validation needs at least two independent files or groups. For a single
+   image, set **Validation** to **0%** and evaluate on other images yourself.
+   Each image needs a pixel size. TIAToolbox reads it from the file and
+   uses QuPath's calibration when the file has none, as with PNG or JPEG
+   tiles. Crops and generated pyramids retain the source coordinates.
+   Rotations and flips, including those inside crops or pyramids, are rejected
+   because Python reads the original file.
 2. Open **Extensions → TIAToolbox → Train model…**. Choose **Patch classification**
    for a single label per patch, or **Semantic segmentation** for a pixel mask.
 3. Select the classes and architecture. Both tasks start with **256 × 256 px**
-   patches at **0.5 µm/px** and **10 epochs**. The training stride starts at
-   **256 px** and follows the patch size until edited.
-   A smaller stride samples overlapping patches. Review the class IDs, sampling
-   and validation settings below. Use a different run name for each experiment.
-4. Click **Review data…** to sample the saved annotations. Check the training
-   and validation image counts, eligible patches and warnings for each class.
+   patches at **0.5 µm/px** and **10 epochs**. Review the sampling and
+   validation settings below. Learning rate, seed, training stride and the
+   other settings that rarely need changing are under **Advanced options**.
+   Use a different run name for each experiment.
+4. Click **Review data…** to sample the saved annotations. The window stays on
+   **Setup** while it samples, then shows the training and validation image
+   counts, eligible patches per class, the model's class IDs, the device
+   training will use, and warnings for classes that are missing, have few
+   patches or are strongly imbalanced.
    Classification and balanced segmentation count patches by dominant class.
    Capped segmentation counts each class present, so totals can overlap.
+   When unannotated pixels are ignored, at least two classes must occur in
+   the training masks. A small region counts even if it never dominates a patch.
 5. Choose **Start training** or **Back to setup**. Going back keeps the
    exported annotations and sampling summary. Each run has its own folder under
    `<project>/tiatoolbox-training/`. Keep `model_config.yaml` and
@@ -103,6 +115,8 @@ include worker startup.
 - Click or drag on the graph, or use the epoch control to inspect the scores
   below it. **View best** jumps to the selected checkpoint. **Latest** follows
   new epochs as they finish. A dash means a score was unavailable or undefined.
+- The saved model is the best epoch by the chosen measure, which is not
+  always the last. When an earlier epoch was kept, the results say so.
 - **Run this model…** opens the saved best checkpoint in the inference window
   with **Current image** selected. Review the settings and click **Run**.
   Moving along the graph changes which scores you see. It does not select
@@ -123,16 +137,19 @@ changes to the selected area annotations. Changes to image names or image type
 alone do not block training. Tagged TIAToolbox predictions are excluded by
 default. Enable their inclusion only after reviewing them.
 
-Patch classification needs at least two classes. Segmentation normally adds
-background as class 0 and learns it from unlabelled pixels inside sampled
-patches. In this mode one annotated class is sufficient and the name
-`Background` is reserved for the automatic background class.
+Patch classification needs at least two classes. With two or more classes,
+segmentation learns only annotated pixels by default, so you can annotate
+example regions. The extension excludes
+unannotated pixels from the loss, Dice and IoU using target value 255.
+Class 0 is the first selected class in the project's class list. Additional
+classes follow in alphabetical order. The review dialog shows the exact mapping.
 
-For partial annotations, select **Ignore unlabelled pixels**. Select at least
-two tissue classes. The extension excludes unlabelled pixels from the loss,
-Dice and IoU using target value 255. Class 0 is the first selected class in
-the project's class list. Additional classes follow in alphabetical order.
-The dialog shows the exact mapping. Only selected annotations are exported.
+Select **Treat unannotated pixels as Background** only when your annotations
+cover every region of the selected classes in the areas you annotated. The
+extension then adds `Background` as class 0 and learns it from unannotated
+pixels inside sampled patches, so the name `Background` is reserved for that
+class. With one selected class this mode is always used, and the model learns
+that class against everything else. Only selected annotations are exported.
 Unclassified annotations do not erase overlapping selected annotations.
 
 #### Sampling and validation
@@ -153,14 +170,32 @@ Unclassified annotations do not erase overlapping selected annotations.
 - **Cap per class per slide** samples up to the requested number for each
   class on each training image. The validation cap is one quarter of this
   number, with a minimum of one.
+- **Minimum class fraction** applies to patch classification in both sampling
+  modes: a patch takes the label of the class covering most of it, and is used
+  only if that class covers at least this fraction (default `0.5`). With small
+  example regions, few patches may qualify. The review dialog warns about
+  classes with few patches; use a smaller patch size or larger annotations.
 - **Balance classes** first finds the class covering the largest fraction
-  of each patch on the fixed grid. A minimum fraction of `0.05` requires a
-  single class to cover at least 5% of the whole patch. The training sampler
+  of each patch on the fixed grid. For segmentation, the default minimum
+  fraction of `0.05` requires a single class to cover at least 5% of the whole
+  patch. The training sampler
   draws the requested number of patches per epoch with replacement, weighting
   each patch by the inverse frequency of its dominant class. Validation uses
   every eligible held-out patch once, with no balancing or cap.
 
-#### Augmentation and optimisation
+#### Advanced options
+
+**Training stride** spaces the candidate training patches. It starts at the
+patch size and follows it until edited; a smaller stride samples overlapping
+patches. It has no effect on prediction (see below).
+
+Classification starts from ImageNet weights by default. TorchVision or timm
+downloads them on first use of each backbone (10–100 MB). If the weights are
+unavailable offline, the review dialog warns that training will start from
+random weights. Incompatible weights stop the run. Clear **Start classification
+from ImageNet weights** to train from scratch. In `training_config.json`,
+`model.pretrained_requested` records your choice and `model.pretrained` records
+whether the weights loaded.
 
 **Light** augmentation is on by default for both tasks. It flips and rotates
 training patches together with their masks and makes small changes to image
@@ -172,27 +207,33 @@ its labels in an epoch, training stops before that epoch can be selected.
 Reduce jitter or use zero to keep patches on their original grid.
 
 Choose Adam or AdamW, a weight decay and either a fixed learning rate or
-cosine decay over the requested epochs. The default saves the lowest
-validation loss, falling back to training loss when there is no validation
-set. For segmentation with validation, **Highest validation Dice** selects
-the checkpoint with the best macro Dice.
+cosine decay over the requested epochs. Segmentation saves the epoch with the
+**Highest validation Dice** by default; validation loss often rises after the
+first epoch while Dice still improves. Classification saves the lowest
+validation loss. Without validation images, both select by training loss.
 
 Each loader uses four workers by default. Enabling validation can keep eight
 workers in memory between epochs. The first epoch can take longer on Windows.
+For images that need QuPath calibration, each worker opens images on demand
+and caches up to two readers. Large plain images can still use substantial RAM.
 Reduce **Workers per loader** on memory-constrained systems, or set it to
 `0` to load patches in the main process.
 
 #### Segmentation models and inference
 
-**Efficient U-Net** requires a patch size divisible by 32. Its inference
-stride follows the training stride up to the patch size to avoid gaps.
+Trained segmentation models predict with tiles that overlap by about an
+eighth of their output size, as TIAToolbox's own segmentation models do.
+Averaging overlapping predictions helps reduce visible seams.
+Patch classifiers predict side-by-side patches without overlap.
+
+**Efficient U-Net** requires a patch size divisible by 32.
 
 **Compact U-Net** takes RGB input and predicts a label at every
 training pixel. Use a patch size divisible by eight. The **Inference margin**
 discards context at each edge only during prediction. For example, a 256 px
-patch with a 32 px margin yields a 192 px output and inference stride.
-Training stride remains independent. Disable automatic tissue masking when
-predicting the whole area of an already cropped region.
+patch with a 32 px margin yields a 192 px output, and tiles step by 168 px.
+Disable automatic tissue masking when predicting the whole area of an
+already cropped region.
 
 The extension reloads CompactUNet automatically. To load this architecture
 in Python outside QuPath, install the matching sidecar package and use
@@ -225,7 +266,10 @@ Models from that runtime can be opened directly. Models from the earlier
 2. **Extensions → TIAToolbox → Run TIAToolbox…**
 3. Choose a pretrained model or select **Use a trained TIAToolbox model** and
    browse to the training run folder. The saved configuration supplies the task,
-   classes and resolution. Choose a device (`cpu`, `cuda`, or `mps`) and batch size.
+   classes and resolution. Choose a device and batch size. **auto** (the
+   default) uses a supported NVIDIA GPU, or the Apple GPU on a Mac, and the
+   CPU otherwise. Search also matches common terms such as *nuclei*, *cell*
+   and *tumour*.
 4. Choose the **Run on** scope.
    - **Current image** runs on the active viewer. If this image already has
      tagged predictions from the same model name, keep them all (the default)
@@ -246,6 +290,8 @@ added remain in place. A model call or contour tracing can take time to finish
 before cancellation takes effect.
 
 The first run of a pretrained model downloads its weights from Hugging Face.
+Predicted classes are added to the project's class list, so you can recolour
+or hide them.
 
 #### Interpreting the results
 
@@ -284,14 +330,16 @@ import qupath.ext.tiatoolbox.TIAToolbox
 
 TIAToolbox.builder()
     .model("resnet18-kather100k")
-    .device("cpu")            // "cpu" | "cuda" | "mps"
+    .device("auto")           // "auto" | "cpu" | "cuda" | "mps"
     .batchSize(8)
     .build()
     .run()                    // active viewer image; returns int (objects added)
 ```
 
 `run(ImageData)` and `run(ImageData, ProgressListener)` overloads are
-available for batch loops. The Python path used is the uv-managed runtime
+available for batch loops. `.numWorkers(n)` sets the tile-reading processes.
+By default whole slides use up to four and smaller images use none, because
+starting them takes longer than they save on a small image. The Python path used is the uv-managed runtime
 installed by the extension, unless overridden with `.pythonExecutable(...)`
 on the builder.
 
@@ -301,7 +349,7 @@ to `model_config.yaml` using the same builder.
 ```groovy
 TIAToolbox.builder()
     .artifactPath("/path/to/tiatoolbox-training/my-run")
-    .device("cpu")
+    .device("auto")
     .build()
     .run()
 ```
@@ -525,11 +573,12 @@ IO configuration. The `engine`, `model` and `classes` fields are optional in thi
   "model":       "resnet18-kather100k",   // any model accepted by the engine
   "wsi_path":    "/abs/path/to/slide.svs",
   "save_dir":    "/tmp/tia-{uuid}",       // GeoJSON is written here
-  "device":      "cpu",                   // "cpu" | "cuda" | "mps"
+  "device":      "auto",                  // "auto" | "cpu" | "cuda" | "mps"
   "batch_size":  8,
-  "num_workers": 0,
-  "classes":     ["Tumor", "Stroma", "Immune cells", "..."]
+  "num_workers": -1,                     // -1: workers only for large images
+  "classes":     ["Tumor", "Stroma", "Immune cells", "..."],
                                           // remaps numeric labels to QuPath class names
+  "mpp":         [0.25, 0.25]             // QuPath's pixel size, used only if the file has none
 }
 
 // response: Python → Java

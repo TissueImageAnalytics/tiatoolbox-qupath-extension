@@ -8,9 +8,15 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import qupath.lib.images.servers.CroppedImageServer;
 import qupath.lib.images.servers.ImageServer;
+import qupath.lib.images.servers.SparseImageServer;
+import qupath.lib.images.servers.TiledTransformingImageServer;
+import qupath.lib.images.servers.TransformingImageServer;
+import qupath.lib.images.servers.ZConcatenatedImageServer;
+import qupath.lib.images.servers.ZProjectedImageServer;
 
 import java.awt.image.BufferedImage;
 import java.nio.file.Path;
+import java.util.List;
 
 /** Coordinate helpers for translating between QuPath display and source-slide coordinates. */
 public final class ImageServerCoordinates {
@@ -28,6 +34,26 @@ public final class ImageServerCoordinates {
         } catch (RuntimeException e) {
             return null;
         }
+    }
+
+    /**
+     * Python reopens the original file, so QuPath may only crop it (handled by
+     * {@link #displayRegionInFullSlideCoordinates}). A rotation, flip or other
+     * transform, or an image combined from several files, would misplace every
+     * label and prediction without any error.
+     */
+    public static void requireOriginalPixels(ImageServer<?> server, String imageName) {
+        displayRegionInFullSlideCoordinates(server, imageName);
+    }
+
+    /** QuPath's pixel width and height in microns, or null for an uncalibrated image. */
+    public static List<Double> pixelSizeMicrons(ImageServer<?> server) {
+        var calibration = server.getPixelCalibration();
+        if (calibration == null || !calibration.hasPixelSizeMicrons()) return null;
+        double width = calibration.getPixelWidthMicrons();
+        double height = calibration.getPixelHeightMicrons();
+        if (!(width > 0 && height > 0 && Double.isFinite(width) && Double.isFinite(height))) return null;
+        return List.of(width, height);
     }
 
     /**
@@ -50,23 +76,55 @@ public final class ImageServerCoordinates {
      * tiatoolbox WSI inference to the same visible canvas.
      */
     public static DisplayRegion displayRegionInFullSlideCoordinates(ImageServer<BufferedImage> server) {
-        if (server instanceof CroppedImageServer cropped) {
-            var region = cropped.getCropRegion();
-            return new DisplayRegion(
-                    region.getX(),
-                    region.getY(),
-                    region.getWidth(),
-                    region.getHeight(),
-                    true);
-        }
-        var openSlideRegion = openSlideRegionFor(server);
-        if (openSlideRegion.bounded()) {
-            return openSlideRegion;
-        }
-        return unboundedRegion(server.getWidth(), server.getHeight());
+        return displayRegionInFullSlideCoordinates(server, server.getMetadata().getName());
     }
 
-    private static DisplayRegion openSlideRegionFor(ImageServer<BufferedImage> server) {
+    /** Resolve and validate the same mapping for annotation export and prediction import. */
+    public static DisplayRegion displayRegionInFullSlideCoordinates(ImageServer<?> server, String imageName) {
+        int width = server.getWidth(), height = server.getHeight();
+        double x = 0, y = 0;
+        boolean cropped = false;
+        while (true) {
+            if (server instanceof CroppedImageServer crop) {
+                var region = crop.getCropRegion();
+                x += region.getX();
+                y += region.getY();
+                cropped = true;
+                server = wrappedServer(server, TransformingImageServer.class, imageName);
+            } else if (server.getClass().getName().equals("qupath.lib.images.servers.PyramidGeneratingImageServer")) {
+                server = wrappedServer(server, server.getClass(), imageName);
+            } else {
+                break;
+            }
+        }
+        if (server instanceof TransformingImageServer<?> || server instanceof SparseImageServer
+                || server instanceof TiledTransformingImageServer || server instanceof ZProjectedImageServer
+                || server instanceof ZConcatenatedImageServer || server.getURIs().size() > 1) {
+            throw new IllegalStateException(String.format(
+                    "“%s” is rotated, flipped or otherwise transformed in QuPath (%s). TIAToolbox reads "
+                            + "the original file, so annotations and predictions would not line up. "
+                            + "Add the image to the project again without the transform.",
+                    imageName, server.getClass().getSimpleName()));
+        }
+        var base = openSlideRegionFor(server);
+        return new DisplayRegion(x + base.x(), y + base.y(), width, height, cropped || base.bounded());
+    }
+
+    // QuPath 0.6 and 0.7 expose no public accessor for these two wrappers.
+    // Never assume a wrapper hides an untransformed source if its layout changes.
+    private static ImageServer<?> wrappedServer(ImageServer<?> wrapper, Class<?> owner, String imageName) {
+        try {
+            var field = owner.getDeclaredField("server");
+            if (field.trySetAccessible() && field.get(wrapper) instanceof ImageServer<?> source && source != wrapper)
+                return source;
+        } catch (ReflectiveOperationException | SecurityException e) {
+            logger.debug("Cannot inspect wrapped QuPath server", e);
+        }
+        throw new IllegalStateException("Cannot verify the source coordinates of “" + imageName
+                + "”. Add the original image without QuPath transformations.");
+    }
+
+    private static DisplayRegion openSlideRegionFor(ImageServer<?> server) {
         if (!"OpenSlide".equals(server.getServerType())) {
             return unboundedRegion(server.getWidth(), server.getHeight());
         }

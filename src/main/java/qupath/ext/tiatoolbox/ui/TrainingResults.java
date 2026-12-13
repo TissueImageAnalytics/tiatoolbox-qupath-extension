@@ -41,6 +41,7 @@ public final class TrainingResults extends VBox {
     private final Hyperlink folder = new Hyperlink(text("folder"));
     private final Label placeholder = new Label(text("empty"));
     private final Label checkpoint = new Label();
+    private final Label kept = new Label();
     private final Button best = new Button(text("best"));
     private final Button runModel = new Button(text("run-model"));
     private final HBox metrics = row();
@@ -111,7 +112,10 @@ public final class TrainingResults extends VBox {
         });
         var controls = row(new Label(text("epoch")), epoch, latest, space(), timing);
         timing.setOpacity(0.85);
-        contents = new VBox(9, bestRow, row(metrics, plotClass, space(), training, validation), curve,
+        kept.setWrapText(true);
+        kept.setMinHeight(Region.USE_PREF_SIZE);
+        visible(kept, false);
+        contents = new VBox(9, bestRow, kept, row(metrics, plotClass, space(), training, validation), curve,
                 controls, tables);
         placeholder.setWrapText(true);
         placeholder.setPadding(new Insets(16, 0, 0, 0));
@@ -172,6 +176,14 @@ public final class TrainingResults extends VBox {
         checkpoint.setText(history.best() == null ? text("no-best")
                 : text("checkpoint", metricTitle(history.bestMetric()), scoreFormat.format(history.bestValue()),
                         history.bestEpoch()));
+        // Users expect the model from the last epoch. Say when an earlier one was kept.
+        boolean earlier = !live && history.best() != null && completed == history.totalEpochs()
+                && history.bestEpoch() < completed;
+        String note = earlier ? text("kept", history.bestEpoch(), history.totalEpochs()) : "";
+        // Advise only when the best epoch came within the first third of the run.
+        if (earlier && history.bestEpoch() * 3 <= history.totalEpochs()) note += " " + text("kept-early");
+        kept.setText(note);
+        visible(kept, earlier);
         visible(runModel, !live && history.modelDirectory() != null && runModel.getOnAction() != null);
         var numbers = history.epochs().stream().map(TrainingHistory.Epoch::number).toList();
         changing = true;

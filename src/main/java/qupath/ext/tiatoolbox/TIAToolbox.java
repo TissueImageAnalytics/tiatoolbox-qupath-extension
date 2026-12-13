@@ -46,7 +46,7 @@ import java.util.concurrent.locks.ReentrantLock;
  *
  * TIAToolbox.builder()
  *     .model("resnet18-kather100k")
- *     .device("cpu")
+ *     .device("auto")
  *     .batchSize(8)
  *     .build()
  *     .run()                          // active image in the current viewer
@@ -157,7 +157,7 @@ public final class TIAToolbox {
         private String engine;
         private String device = TIAPrefs.device.get();
         private int batchSize = TIAPrefs.batchSize.get();
-        private int numWorkers = 0;
+        private int numWorkers = -1;
         private List<String> classes;
         private String pythonExecutable;
         private String artifactPath;
@@ -190,10 +190,20 @@ public final class TIAToolbox {
          */
         public Builder engine(String engine) { this.engine = engine; return this; }
 
-        /** Inference device: {@code "cpu"}, {@code "cuda"}, {@code "mps"}. */
+        /**
+         * Inference device: {@code "auto"} (a supported NVIDIA GPU, then Apple's MPS,
+         * then the CPU), {@code "cpu"}, {@code "cuda"} or {@code "mps"}.
+         */
         public Builder device(String device) { this.device = device; return this; }
 
         public Builder batchSize(int batchSize) { this.batchSize = batchSize; return this; }
+
+        /**
+         * Data loader worker processes; 0 reads tiles in the main Python process.
+         * The default, -1, lets Python choose: up to four workers for whole slides,
+         * where reading tiles is the bottleneck (twice as fast in a test), and none
+         * for smaller images, where starting workers takes longer than it saves.
+         */
         public Builder numWorkers(int numWorkers) { this.numWorkers = numWorkers; return this; }
 
         /** Whether WSI-mode inference should auto-generate a tissue mask. */
@@ -322,7 +332,9 @@ public final class TIAToolbox {
 
     public Predictions predictWithStats(ImageData<BufferedImage> imageData, ProgressListener listener) {
         if (imageData == null) throw new IllegalArgumentException("imageData must not be null");
-        var wsiPath = ImageServerCoordinates.sourcePath(imageData.getServer());
+        var server = imageData.getServer();
+        var region = ImageServerCoordinates.displayRegionInFullSlideCoordinates(server);
+        var wsiPath = ImageServerCoordinates.sourcePath(server);
         if (wsiPath == null) throw new IllegalStateException("Image has no file path on disk; cannot run inference.");
 
         reserveRuntime(listener);
@@ -333,7 +345,8 @@ public final class TIAToolbox {
             var saveDir = imageSaveDir(wsiPath);
             var request = new InferenceRequest(engine, model, wsiPath.toAbsolutePath().toString(),
                     saveDir.toAbsolutePath().toString(), device, batchSize, numWorkers, classes,
-                    artifactPath, autoGetMask, visibleBoundsFor(imageData));
+                    artifactPath, autoGetMask, visibleBoundsFor(region),
+                    ImageServerCoordinates.pixelSizeMicrons(server));
 
             var response = InferenceResponse.fromJson(runner.runInference(request.toJson(), listener));
             checkCancelled(listener);
@@ -430,8 +443,7 @@ public final class TIAToolbox {
 
     // -- Helpers --------------------------------------------------------------
 
-    private static InferenceRequest.VisibleBounds visibleBoundsFor(ImageData<BufferedImage> imageData) {
-        var region = ImageServerCoordinates.displayRegionInFullSlideCoordinates(imageData.getServer());
+    private static InferenceRequest.VisibleBounds visibleBoundsFor(ImageServerCoordinates.DisplayRegion region) {
         if (!region.bounded()) {
             return null;
         }

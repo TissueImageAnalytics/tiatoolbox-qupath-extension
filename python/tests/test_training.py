@@ -7,6 +7,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock
@@ -64,6 +65,11 @@ def test_training_defaults_and_overrides(segmentation):
     assert defaults["patch_size"] == defaults["stride"] == 256
     assert defaults["augmentation"] == "light"
     assert defaults["jitter"] == 0
+    # Classification labels a patch by its dominant class, so it must cover half the patch.
+    assert defaults["min_fraction"] == (0.0 if segmentation else 0.5)
+    assert defaults["monitor"] == ("dice" if segmentation else "loss")
+    balanced = training._resolve_options({"sampling": "balanced"}, segmentation=segmentation)
+    assert balanced["min_fraction"] == (0.05 if segmentation else 0.5)
 
     custom = training._resolve_options(
         {"patch_size": 128, "epochs": 1, "augmentation": "none"}, segmentation=segmentation
@@ -93,18 +99,24 @@ def test_default_loader_workers_and_training_only_augmentation(tmp_path, tiny_sl
         assert (loader.dataset.dataset.pair_transform is not None) == (name == "train_loader")
 
 
-def test_sidecar_workers_on_calibrated_tiffs(tmp_path, tiny_slide):
+@pytest.mark.parametrize("use_png", [False, True])
+def test_sidecar_workers_on_calibrated_images(tmp_path, tiny_slide, use_png):
     """Exercise real persistent workers from a callback thread, with a hard timeout."""
     slides = []
     rng = np.random.default_rng(1)
     for split in ("train", "val"):
-        path = tmp_path / f"{split}.tiff"
-        tifffile.imwrite(
-            path, rng.integers(256, size=(128, 128, 3), dtype=np.uint8),
-            tile=(32, 32), photometric="rgb", metadata=None,
-            resolution=(1250, 1250), resolutionunit="CENTIMETER",  # 8 microns per pixel
-        )
-        slides.append(dict(tiny_slide, name=path.name, wsi_path=str(path), split=split))
+        pixels = rng.integers(256, size=(128, 128, 3), dtype=np.uint8)
+        if use_png:
+            path = tmp_path / f"{split}.png"
+            Image.fromarray(pixels).save(path)
+        else:
+            path = tmp_path / f"{split}.tiff"
+            tifffile.imwrite(
+                path, pixels, tile=(32, 32), photometric="rgb", metadata=None,
+                resolution=(1250, 1250), resolutionunit="CENTIMETER",  # 8 microns per pixel
+            )
+        slides.append(dict(tiny_slide, name=path.name, wsi_path=str(path), split=split,
+                           mpp=[8, 8] if use_png else None))
     request = {
         "slides": slides,
         "classes": ["Stroma", "Tumor"],
@@ -121,6 +133,8 @@ def test_sidecar_workers_on_calibrated_tiffs(tmp_path, tiny_slide):
         from concurrent.futures import ThreadPoolExecutor
         sys.path.insert(0, sys.argv[1])
         from qupath_tiatoolbox.bridge import TIATask
+        from qupath_tiatoolbox.log_config import configure_logging
+        configure_logging("INFO")
 
         workers = []
         class Listener:
@@ -139,11 +153,12 @@ def test_sidecar_workers_on_calibrated_tiffs(tmp_path, tiny_slide):
     """)
     # Use the same sidecar sources as pytest, including under isolated Python.
     source = str(Path(training.__file__).resolve().parents[1])
-    subprocess.run(
+    run = subprocess.run(
         [sys.executable, "-I", "-X", "utf8", "-c", script, source],
-        input=json.dumps(request), text=True, check=True, timeout=180,
+        input=json.dumps(request), text=True, check=True, timeout=180, stderr=subprocess.PIPE,
         env=dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", CUDA_VISIBLE_DEVICES="-1"),
     )
+    assert "Unknown scale" not in run.stderr
     history = json.loads((tmp_path / "history.json").read_text(encoding="utf-8"))
     assert len(history) == 2 and "val_loss" in history[1]
 
@@ -193,12 +208,15 @@ def test_train_and_reload(tmp_path, tiny_slide, task, model_type, backbone, vali
     assert preview["train_counts"] == {"Stroma": 1, "Tumor": 1}
     assert preview["val_counts"] == {"Stroma": int(validation), "Tumor": int(validation)}
     assert preview["draws"] == preview["train_samples"] == 2
-    assert preview["warnings"] == []
+    (warning,) = preview["warnings"]
+    assert warning.startswith("Few training patches for Stroma (1), Tumor (1).")
+    assert preview["device"] == "the CPU"
 
     model, config = load_trained_model(result["artifact"])
     assert type(model).__name__ == model_type
     assert config.patch_input_shape == [64, 64]
-    assert config.stride_shape == [64, 64]
+    # Segmentation tiles overlap by an eighth; classification patches never overlap.
+    assert config.stride_shape == ([56, 56] if task == "semantic_segmentation" else [64, 64])
     assert config.input_resolutions == [{"resolution": 8, "units": "mpp"}]
     if task == "semantic_segmentation":
         assert isinstance(config, IOSegmentorConfig)
@@ -214,29 +232,112 @@ def test_train_and_reload(tmp_path, tiny_slide, task, model_type, backbone, vali
         assert torch.all(model.preproc_func(white) == 1)
 
 
-def test_efficient_unet_validates_patch_and_bounds_prediction_stride():
+def test_efficient_unet_validates_patch_and_overlaps_prediction_tiles():
     kwargs = dict(
         task_type="semantic_segmentation",
         model_spec={"model_type": "EfficientUNetTissueMaskModel"},
         class_dict={0: "Background", 1: "Tissue"},
-        stride=224,
         mpp=1,
     )
     with pytest.raises(ValueError, match="divisible by 32"):
         training._build_model_and_export(patch_size=240, **kwargs)
     _, export = training._build_model_and_export(patch_size=128, **kwargs)
-    assert export.ioconfig.patch_output_shape == export.ioconfig.stride_shape == [128, 128]
+    assert export.ioconfig.patch_output_shape == [128, 128]
+    assert export.ioconfig.stride_shape == [112, 112]
+    assert [training.prediction_stride(n) for n in (2, 96, 256, 512)] == [1, 84, 224, 448]
 
 
-def test_dice_needs_validation(tmp_path, tiny_slide):
-    with pytest.raises(ValueError, match="requires validation"):
+def test_classifiers_start_from_imagenet_weights_or_say_why_not(monkeypatch):
+    from tiatoolbox.models.architecture import vanilla
+
+    model, export = training._build_model_and_export(
+        task_type="patch_classification",
+        model_spec={"backbone": "mobilenet_v3_small"},
+        class_dict={0: "Stroma", 1: "Tumor"},
+        patch_size=64,
+        mpp=8,
+    )
+    assert "pretrained" not in export.model_kwargs  # The export reloads its own weights.
+    real = vanilla._get_architecture
+    downloaded = real("mobilenet_v3_small")  # Stands in for the ImageNet download.
+    monkeypatch.setattr(
+        vanilla, "_get_architecture",
+        lambda name, weights=None: downloaded if weights == "DEFAULT" else real(name),
+    )
+    assert training._load_pretrained_backbone(model, "CNNModel", "mobilenet_v3_small") is None
+    for loaded, source in zip(
+        model.feat_extract.state_dict().values(), downloaded.state_dict().values(), strict=True
+    ):
+        assert torch.equal(loaded, source)
+
+    def offline(*args, **kwargs):
+        raise ConnectionError("no network")
+
+    monkeypatch.setattr(vanilla, "_get_architecture", offline)
+    warning = training._load_pretrained_backbone(model, "CNNModel", "mobilenet_v3_small")
+    assert warning.startswith("ImageNet weights for mobilenet_v3_small could not be loaded (ConnectionError)")
+
+
+@pytest.mark.parametrize("requested,offline", [(True, True), (True, False), (False, False)])
+def test_preview_records_actual_initialisation(tmp_path, tiny_slide, monkeypatch, requested, offline):
+    from tiatoolbox.models.architecture import vanilla
+
+    original = vanilla._get_architecture
+    downloads = []
+
+    def load(name, weights=None):
+        if weights is not None:
+            downloads.append(name)
+            if offline:
+                raise ConnectionError("offline")
+        return original(name)
+
+    monkeypatch.setattr(vanilla, "_get_architecture", load)
+    listener = Mock()
+    listener.confirmTraining.return_value = False
+    with pytest.raises(training.TrainingCancelled):
         training.run_training({
-            "task_type": "semantic_segmentation",
-            "options": {"monitor": "dice"},
+            "model": {"backbone": "mobilenet_v3_small", "pretrained": requested},
+            "options": {"patch_size": 64, "mpp": 8, "device": "cpu"},
             "slides": [dict(tiny_slide, split="train")],
-            "classes": ["Stroma"],
+            "classes": ["Stroma", "Tumor"],
             "output_dir": str(tmp_path),
-        })
+        }, listener=listener)
+    config = json.loads((tmp_path / "training_config.json").read_text())
+    assert bool(downloads) == requested
+    assert config["model"]["pretrained_requested"] == requested
+    assert config["model"]["pretrained"] == (requested and not offline)
+    assert any("random weights" in warning for warning in config["preview"]["warnings"]) == offline
+
+
+def test_incompatible_weights_stop_training(monkeypatch):
+    from tiatoolbox.models.architecture import vanilla
+
+    model = Mock(feat_extract=torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)))
+    bad = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.Linear(5, 2))
+    monkeypatch.setattr(vanilla, "_get_architecture", lambda *a, **kw: bad)
+    with pytest.raises(RuntimeError, match="size mismatch"):
+        training._load_pretrained_backbone(model, "CNNModel", "resnet18")
+    monkeypatch.setattr(vanilla, "_get_architecture", Mock(side_effect=PermissionError("cache")))
+    with pytest.raises(PermissionError, match="cache"):
+        training._load_pretrained_backbone(model, "CNNModel", "resnet18")
+
+
+def test_dice_without_validation_selects_by_training_loss(tmp_path, tiny_slide, monkeypatch):
+    trainer = Mock()
+    trainer.return_value.best_epoch = 1
+    monkeypatch.setattr(training, "Trainer", trainer)
+    result = training.run_training({
+        "task_type": "semantic_segmentation",
+        "options": {"device": "cpu", "patch_size": 64, "mpp": 8, "num_workers": 0},
+        "slides": [dict(tiny_slide, split="train")],
+        "classes": ["Stroma"],
+        "output_dir": str(tmp_path),
+    })
+    config = trainer.call_args.kwargs["config"]
+    assert result["best_metric"] == config.monitor == "train_loss"
+    assert config.monitor_mode == "min"
+    assert json.loads((tmp_path / "training_config.json").read_text())["options"]["monitor"] == "loss"
 
 
 @pytest.mark.parametrize(
@@ -271,12 +372,90 @@ def test_missing_source_calibration_names_slide(tmp_path):
     path = tmp_path / "small.png"
     Image.new("RGB", (128, 128)).save(path)
     slide = training._SlideSpec("Uncalibrated ROI", path, tmp_path / "unused", "train")
-    with pytest.raises(ValueError, match="MPP.*Uncalibrated ROI.*embedded"):
-        training._validate_patch_size_against_slides([slide], patch_size=64, mpp=8)
+    with pytest.raises(ValueError, match="Uncalibrated ROI has no pixel size .MPP. in its file or in QuPath"):
+        training._check_slides([slide], patch_size=64, mpp=8)
+
+
+def test_qupath_pixel_size_fills_in_only_for_files_without_one(tmp_path):
+    png = tmp_path / "tile.png"
+    Image.new("RGB", (128, 128)).save(png)
+    tiff = tmp_path / "tile.tiff"
+    tifffile.imwrite(
+        tiff, np.zeros((128, 128, 3), dtype=np.uint8), tile=(32, 32), photometric="rgb",
+        metadata=None, resolution=(1250, 1250), resolutionunit="CENTIMETER",  # 8 microns per pixel
+    )
+    slides = training._parse_slides([
+        {"name": "PNG", "wsi_path": str(png), "geojson_path": "a", "split": "train", "mpp": [4, 4]},
+        {"name": "TIFF", "wsi_path": str(tiff), "geojson_path": "b", "split": "val", "mpp": [2, 2]},
+        {"name": "Bad", "wsi_path": str(png), "geojson_path": "c", "split": "val", "mpp": [0, None]},
+    ])
+    assert [slide.mpp for slide in slides] == [(4.0, 4.0), (2.0, 2.0), None]
+    # At 8 MPP the PNG tile is 64 px wide using QuPath's 4 MPP; the TIFF keeps its own 8 MPP.
+    png_slide, tiff_slide = training._check_slides(slides[:2], patch_size=64, mpp=8)
+    assert png_slide.mpp == (4.0, 4.0) and tiff_slide.mpp is None
+    with training._open_slide(png_slide) as reader:
+        assert [int(size) for size in reader.slide_dimensions(resolution=8, units="mpp")] == [64, 64]
+    with pytest.raises(ValueError, match="larger than some selected"):
+        training._check_slides(slides[:2], patch_size=96, mpp=8)
 
 
 @pytest.mark.parametrize("sampling", ["capped", "balanced"])
-def test_classification_checks_sampled_labels_before_training(tmp_path, tiny_slide, sampling):
+def test_png_tiles_train_with_qupath_pixel_size(tmp_path, sampling):
+    # The coverage mask reads a thumbnail by objective power, which PNG files lack too.
+    png = tmp_path / "tile.png"
+    Image.fromarray(
+        np.random.default_rng(1).integers(0, 256, size=(128, 128, 3), dtype=np.uint8)
+    ).save(png)
+    labels = tmp_path / "labels.geojson"
+    labels.write_text(json.dumps({"type": "FeatureCollection", "features": [
+        {
+            "type": "Feature",
+            "geometry": mapping(box(x + 4, 4, x + 60, 124)),
+            "properties": {"classification": {"name": name}},
+        }
+        for x, name in [(0, "Stroma"), (64, "Tumor")]
+    ]}))
+    listener = Mock()
+    listener.confirmTraining.return_value = False
+    with pytest.raises(training.TrainingCancelled):
+        training.run_training({
+            "classes": ["Stroma", "Tumor"],
+            "slides": [{
+                "name": "Tile", "wsi_path": str(png), "geojson_path": str(labels),
+                "split": "train", "mpp": [8, 8],
+            }],
+            "output_dir": str(tmp_path / "run"),
+            "options": {"patch_size": 64, "mpp": 8, "sampling": sampling},
+        }, listener=listener)
+    preview = json.loads(listener.confirmTraining.call_args.args[0])
+    assert preview["train_counts"] == {"Stroma": 2, "Tumor": 2}
+
+
+def test_calibrated_worker_snapshot_excludes_decoded_images(tmp_path):
+    slides = []
+    for i in range(5):
+        path = tmp_path / f"{i}.png"
+        Image.new("RGB", (512, 512), color="blue").save(path)
+        slides.append(training._SlideSpec(str(i), path, tmp_path / "unused", "train", mpp=(4, 4)))
+    with training._SlideDataset(
+        slides, annotation_stores=[s.geojson_path for s in slides], patch_size=128,
+        stride=128, resolution=8, units="mpp",
+        target_builder=training._target_builder("patch_classification", {"A": 0, "B": 1}, {}),
+    ) as dataset:
+        assert len(dataset) == 20
+        for index in range(len(slides)):
+            assert tuple(dataset._get_reader(index).info.mpp) == (4, 4)
+        assert len(dataset._reader_cache) <= 2
+        snapshot = pickle.dumps(dataset)
+        assert len(snapshot) < 50_000
+        with pickle.loads(snapshot) as restored:
+            assert not restored._reader_cache
+            assert tuple(restored._get_reader(0).info.mpp) == (4, 4)
+
+
+@pytest.mark.parametrize("sampling", ["capped", "balanced"])
+@pytest.mark.parametrize("segmentation", [False, True])
+def test_checks_sampled_labels_before_training(tmp_path, tiny_slide, sampling, segmentation):
     # A selected class present only on validation slides cannot be learned.
     annotations = json.loads(Path(tiny_slide["geojson_path"]).read_text())
     slides = []
@@ -287,7 +466,9 @@ def test_classification_checks_sampled_labels_before_training(tmp_path, tiny_sli
     listener = Mock()
     with pytest.raises(ValueError, match="two classes.*Tumor"):
         training.run_training({
-            "options": {"sampling": sampling, "patch_size": 64, "mpp": 8},
+            "task_type": "semantic_segmentation" if segmentation else "patch_classification",
+            "options": {"sampling": sampling, "patch_size": 64, "mpp": 8,
+                        "ignore_unlabelled": segmentation},
             "classes": ["Stroma", "Tumor"],
             "slides": slides,
             "output_dir": str(tmp_path),
@@ -354,8 +535,9 @@ def test_preview_handles_utf8_hierarchies_and_missing_validation_class(tmp_path,
     preview = json.loads(listener.confirmTraining.call_args.args[0])
     assert preview["train_counts"] == {"Tumeur: Positive": 2, "Stromă: Positive": 2}
     assert preview["val_counts"] == {"Tumeur: Positive": 2, "Stromă: Positive": 0}
-    assert len(preview["warnings"]) == 1
-    assert "Stromă: Positive" in preview["warnings"][0]
+    missing, few = preview["warnings"]
+    assert missing == "No validation patches for Stromă: Positive."
+    assert few.startswith("Few training patches for Tumeur: Positive (2), Stromă: Positive (2).")
     assert not (tmp_path / "model_config.yaml").exists()
     listener.confirmTraining.side_effect = RuntimeError("Preview unavailable")
     with pytest.raises(RuntimeError, match="Preview unavailable"):
@@ -383,7 +565,7 @@ def test_unlabelled_jitter_epoch_cannot_save_weights(tmp_path, tiny_slide, segme
             "options": {
                 "device": "cpu", "num_workers": 0, "patch_size": 64, "mpp": 8,
                 "sampling": "balanced", "samples_per_epoch": 8, "jitter": 12,
-                "seed": 4, "ignore_unlabelled": segmentation,
+                "seed": 4, "ignore_unlabelled": segmentation, "min_fraction": 0.05,
             },
         })
     assert not (tmp_path / "best_model_weights.pth").exists()
@@ -441,7 +623,8 @@ def test_balanced_compact_segmentation(tmp_path, tiny_slide):
     assert model.class_dict == {0: "Tumor", 1: "Stroma"}
     assert model.inference_margin == 8
     assert io.patch_input_shape == [64, 64]
-    assert io.patch_output_shape == io.stride_shape == [48, 48]
+    assert io.patch_output_shape == [48, 48]
+    assert io.stride_shape == [42, 42]
     assert io.ignore_index is None
 
 
@@ -523,22 +706,35 @@ def test_segmentation_preview_distinguishes_presence_from_dominance(tmp_path, ti
     slides = training._parse_slides([dict(tiny_slide, split="train")])
     stores = training._build_stores(slides, tmp_path, None)
     options = training._resolve_options(
-        {"sampling": sampling, "patch_size": 64, "mpp": 8}, segmentation=True
+        {"sampling": sampling, "patch_size": 64, "mpp": 8, "ignore_unlabelled": True}, segmentation=True
     )
-    classes = {"Stroma": 1, "Tumor": 2}
+    classes = {"Stroma": 0, "Tumor": 1}
     builder = training._target_builder("semantic_segmentation", classes, options)
     sampled = training._training_subsets(slides, stores, builder, None, options, None, None)
-    preview = sampled.preview(classes, segmentation=True)
+    preview = sampled.preview(classes, segmentation=True, ignore_unlabelled=True)
     assert preview["train_samples"] == 4
     if sampling == "capped":
         assert preview["count_kind"] == "contains"
         assert preview["train_counts"] == {"Stroma": 4, "Tumor": 1}
-        assert preview["warnings"] == []
+        (few,) = preview["warnings"]
+        assert few.startswith("Few training patches for Stroma (4), Tumor (1).")
     else:
         assert preview["count_kind"] == "dominant"
         assert preview["train_counts"] == {"Stroma": 4, "Tumor": 0}
-        assert len(preview["warnings"]) == 1
-        assert "dominated by Tumor" in preview["warnings"][0]
+        missing, few = preview["warnings"]
+        assert "dominated by Tumor" in missing
+        assert few.startswith("Few training patches for Stroma (4).")
+
+
+def test_preview_flags_imbalance_only_without_balanced_sampling():
+    counts = Counter({0: 300, 1: 25})
+    data = training._TrainingData(list(range(325)), None, None, 400, counts, Counter())
+    (warning,) = data.preview({"Stroma": 0, "Tumor": 1}, segmentation=False)["warnings"]
+    assert warning == (
+        "Training patches are imbalanced: Stroma 300, Tumor 25. Consider Balance classes sampling."
+    )
+    balanced = training._TrainingData(list(range(325)), None, Mock(__len__=lambda _: 384), 400, counts, Counter())
+    assert balanced.preview({"Stroma": 0, "Tumor": 1}, segmentation=False)["warnings"] == []
 
 
 def test_balanced_classification_requires_dominant_coverage(tmp_path, tiny_slide):

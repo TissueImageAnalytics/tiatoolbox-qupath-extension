@@ -5,6 +5,7 @@ remapping. None of them import torch/tiatoolbox or download a model.
 """
 
 import json
+import logging
 
 import numpy as np
 import pytest
@@ -133,6 +134,27 @@ class TestLoad:
 
 
 class TestRunEngine:
+    def test_geometry_warnings_are_summarised_even_on_failure(self, tmp_path, monkeypatch, caplog):
+        class Failed:
+            def __init__(self, **kwargs):
+                pass
+
+            def run(self, **kwargs):
+                for _ in range(3):
+                    logging.getLogger().warning("Invalid geometry found, fix using buffer().")
+                logging.getLogger().warning("Read failure")
+                raise RuntimeError("stopped")
+
+        monkeypatch.setattr(runners, "_load", lambda _: Failed)
+        slide = tmp_path / "test.svs"
+        slide.touch()
+        filters = list(logging.getLogger().filters)
+        with pytest.raises(RuntimeError, match="stopped"):
+            runners.run_engine(wsi_path=str(slide), save_dir=str(tmp_path / "out"))
+        assert "attempted to repair 3 invalid geometries in test.svs" in caplog.text
+        assert "Read failure" in caplog.text
+        assert logging.getLogger().filters == filters
+
     @pytest.mark.parametrize("mask", [True, False])
     def test_mask_hint_only_for_automatic_filtering(self, tmp_path, monkeypatch, mask):
         class NoPatches:
@@ -259,3 +281,22 @@ class TestNumpyHelpers:
             probabilities, postproc=lambda x: x.argmax(axis=-1), masked_id=2
         )
         np.testing.assert_array_equal(result, [[0, 2, 1]])
+
+
+class TestAutoWorkers:
+    @pytest.mark.parametrize(
+        "start, pixels, cpus, expected",
+        [
+            ("spawn", 50_000 * 50_000, 16, 4),  # a whole slide
+            ("spawn", 5_000 * 5_000, 16, 0),  # a crop: starting workers costs more
+            ("spawn", 50_000 * 50_000, 2, 1),
+            ("fork", 15_000 * 15_000, 16, 4),  # forked workers start at once
+            ("fork", 5_000 * 5_000, 16, 0),
+        ],
+    )
+    def test_workers_only_where_they_pay_off(self, monkeypatch, start, pixels, cpus, expected):
+        import multiprocessing
+
+        monkeypatch.setattr(multiprocessing, "get_start_method", lambda allow_none=False: start)
+        monkeypatch.setattr(runners.os, "cpu_count", lambda: cpus)
+        assert runners._auto_workers(pixels) == expected

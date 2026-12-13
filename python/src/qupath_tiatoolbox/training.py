@@ -10,9 +10,11 @@ from collections import Counter
 from collections.abc import Iterator
 from concurrent.futures import CancelledError
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
+from urllib.error import URLError
 
 import numpy as np
 import torch
@@ -38,12 +40,26 @@ from tiatoolbox.models.training import (
     get_augmentation,
     set_seed,
 )
+from tiatoolbox.models.training._resources import _cache_resource
 from tiatoolbox.models.training.export import DEFAULT_CONFIG_FILENAME
 from tiatoolbox.wsicore.wsireader import WSIReader
 from torch import nn
 from torch.utils.data import DataLoader, Subset
 
+from .calibration import pixel_size, reader_kwargs, valid_mpp
+from .devices import describe, resolve_device
+from .log_config import configure_worker
+
 logger = logging.getLogger(__name__)
+
+# Preview warnings: classes with fewer training patches than this, and a ratio
+# between the largest and smallest class, suggest the data needs another look.
+_FEW_PATCHES = 20
+_IMBALANCE_RATIO = 10
+_COVERAGE_ADVICE = (
+    "Check the image split and annotations. Try a smaller patch size or larger annotated "
+    "regions before lowering Minimum class fraction."
+)
 
 
 @dataclass(frozen=True)
@@ -54,6 +70,8 @@ class _SlideSpec:
     split: str
     origin_x: float = 0.0
     origin_y: float = 0.0
+    # QuPath's pixel size, used only for files that do not record their own.
+    mpp: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -66,30 +84,63 @@ class _TrainingData:
     grid_size: int
     train_counts: Counter[int]
     val_counts: Counter[int]
+    # Balanced counts describe dominance. Masks may contain additional labels.
+    mask_labels: dict[str, set[int]] | None = None
 
-    def preview(self, class_mapping: dict[str, int], *, segmentation: bool) -> dict[str, Any]:
+    def preview(
+        self, class_mapping: dict[str, int], *, segmentation: bool, ignore_unlabelled: bool = False
+    ) -> dict[str, Any]:
         train = {name: self.train_counts[index] for name, index in class_mapping.items()}
         val = {name: self.val_counts[index] for name, index in class_mapping.items()}
         if not segmentation and sum(count > 0 for count in train.values()) < 2:
             missing = ", ".join(name for name, count in train.items() if not count)
             raise ValueError(
                 "Patch classification needs at least two classes in the training patches. "
-                f"No training patches for {missing}. Check the split, annotations and patch size."
+                f"No training patches for {missing}. {_COVERAGE_ADVICE}"
             )
         balanced = self.sampler is not None
         warnings = []
         for split, counts in (("training", train), ("validation", val)):
             if split == "validation" and self.val is None:
                 continue
-            missing = ", ".join(name for name, count in counts.items() if not count)
+            labels = self.mask_labels[split] if self.mask_labels is not None else {
+                class_mapping[name] for name, count in counts.items() if count
+            }
+            missing = ", ".join(name for name, label in class_mapping.items() if label not in labels)
+            if split == "training" and ignore_unlabelled and len(labels) < 2:
+                raise ValueError(
+                    "Segmentation with unannotated pixels ignored needs at least two classes "
+                    f"in the training masks. No training pixels for {missing}. "
+                    "Check the image split or add examples of the missing classes to training images."
+                )
             if missing:
-                if segmentation and balanced:
+                warnings.append(f"No {split} patches for {missing}.")
+            if segmentation and balanced:
+                minority = ", ".join(
+                    name for name, count in counts.items() if not count and class_mapping[name] in labels
+                )
+                if minority:
                     warnings.append(
-                        f"No {split} patches are dominated by {missing}. "
-                        "These labels may still appear in smaller regions."
+                        f"No {split} patches are dominated by {minority}. "
+                        "These labels are present in smaller regions."
                     )
-                else:
-                    warnings.append(f"No {split} patches for {missing}.")
+        few = {name: count for name, count in train.items() if 0 < count < _FEW_PATCHES}
+        if few:
+            listed = ", ".join(f"{name} ({count})" for name, count in few.items())
+            warnings.append(
+                f"Few training patches for {listed}. The model may not learn "
+                f"{'this class' if len(few) == 1 else 'these classes'} reliably. "
+                "Add annotations or use a smaller patch size."
+            )
+        present = {name: count for name, count in train.items() if count}
+        if not balanced and len(present) > 1:
+            largest = max(present, key=present.__getitem__)
+            smallest = min(present, key=present.__getitem__)
+            if present[largest] >= _IMBALANCE_RATIO * present[smallest]:
+                warnings.append(
+                    f"Training patches are imbalanced: {largest} {present[largest]}, "
+                    f"{smallest} {present[smallest]}. Consider Balance classes sampling."
+                )
         return {
             "train_counts": train,
             "val_counts": val,
@@ -170,12 +221,17 @@ def _resolve_options(payload: dict[str, Any], *, segmentation: bool) -> dict[str
         "learning_rate": 1e-4,
         "weight_decay": 0.0,
         "scheduler": "none",
-        "monitor": "loss",
+        # Validation loss often rises after the first epoch while Dice still improves.
+        "monitor": "dice" if segmentation else "loss",
         "inference_margin": 0,
         "split_metadata_key": "",
         **payload,
     }
     options.setdefault("stride", options["patch_size"])
+    # A classification patch is labelled by its dominant class, so require it to
+    # cover half the patch. Segmentation learns every labelled pixel instead.
+    if not segmentation:
+        options.setdefault("min_fraction", 0.5)
     options.setdefault("min_fraction", 0.05 if options["sampling"] == "balanced" else 0.0)
     choices = {
         "sampling": ("capped", "balanced"),
@@ -260,8 +316,10 @@ def run_training(
         raise ValueError("Each training slide must have a train or val split.")
     if not any(slide.split == "train" for slide in slides):
         raise ValueError("Training request contains no training slides.")
-    if options["monitor"] == "dice" and not any(slide.split == "val" for slide in slides):
-        raise ValueError("Selecting the best model by Dice requires validation slides.")
+    has_validation = any(slide.split == "val" for slide in slides)
+    # An explicit metadata split might assign every image to training.
+    if not has_validation:
+        options["monitor"] = "loss"
     if options["sampling"] == "balanced":
         slides.sort(key=lambda slide: (slide.wsi_path.name, str(slide.wsi_path)))
 
@@ -272,13 +330,11 @@ def run_training(
     if not is_segmentation:
         model_spec.setdefault("backbone", "resnet18")
     patch_size = int(options["patch_size"])
-    stride = int(options["stride"])
     mpp = float(options["mpp"])
     seed = int(options["seed"])
+    device = resolve_device(str(options["device"]), allow_mps=False)
     _check_cancelled(cancel_event)
-    _validate_patch_size_against_slides(
-        slides, patch_size=patch_size, mpp=mpp, cancel_event=cancel_event
-    )
+    slides = _check_slides(slides, patch_size=patch_size, mpp=mpp, cancel_event=cancel_event)
     output_dir.mkdir(parents=True, exist_ok=True)
     stores = _build_stores(slides, output_dir / "annotation-stores", listener, cancel_event)
 
@@ -293,7 +349,6 @@ def run_training(
         model_spec=model_spec,
         class_dict=class_dict,
         patch_size=patch_size,
-        stride=stride,
         mpp=mpp,
         ignore_unlabelled=ignore_unlabelled,
         inference_margin=int(options["inference_margin"]),
@@ -303,7 +358,10 @@ def run_training(
         slides, stores, target_builder, model.preproc_func, options, listener, cancel_event
     )
     try:
-        preview = data.preview(class_mapping, segmentation=is_segmentation)
+        preview = data.preview(
+            class_mapping, segmentation=is_segmentation, ignore_unlabelled=ignore_unlabelled
+        )
+        preview["device"] = describe(device)
         batch_size = int(options["batch_size"])
         # DenseNet's last pooling layer rounds down, leaving a 1x1 feature map up to 60 px.
         singleton_limit = 60 if model_spec.get("backbone") == "densenet121" else 32
@@ -318,13 +376,29 @@ def run_training(
                 "or choose a batch size that avoids a final batch of one."
             )
 
-        monitor = ("val_" if data.val is not None else "train_") + options["monitor"]
+        # Check the samples before fetching weights. Preserve the requested
+        # setting alongside the actual initialization for reproducibility.
+        if not is_segmentation:
+            requested = bool(model_spec.get("pretrained"))
+            model_spec["pretrained_requested"] = requested
+            model_spec["pretrained"] = False
+            if requested:
+                _check_cancelled(cancel_event)
+                _safe_status(listener, f"Loading ImageNet weights for {model_spec['backbone']}...")
+                problem = _load_pretrained_backbone(model, model_spec["model_type"], model_spec["backbone"])
+                if problem:
+                    preview["warnings"].append(problem)
+                else:
+                    model_spec["pretrained"] = True
+
+        monitor = ("val_" if has_validation else "train_") + options["monitor"]
         config = {
             "task_type": task_type,
             "model": model_spec,
             "classes": classes,
             "class_mapping": class_mapping,
             "options": options,
+            "device": device,
             "output_dir": str(output_dir),
             "slides": [asdict(slide) for slide in slides],
             "grid_patches": data.grid_size,
@@ -344,9 +418,13 @@ def run_training(
         _check_cancelled(cancel_event)
         return _fit_model(model, export, data, config, listener, cancel_event)
     finally:
-        data.train.dataset.close()
-        if data.val is not None:
-            data.val.dataset.close()
+        _close_datasets(data)
+
+
+def _close_datasets(data: _TrainingData) -> None:
+    data.train.dataset.close()
+    if data.val is not None:
+        data.val.dataset.close()
 
 
 def _fit_model(
@@ -360,6 +438,7 @@ def _fit_model(
     """Fit the confirmed sample set and publish the last complete epoch."""
     options = config["options"]
     monitor = config["best_metric"]
+    by_dice = monitor.endswith("_dice")
     output_dir = Path(config["output_dir"])
     config_file = output_dir / "training_config.json"
     is_segmentation = config["task_type"] == "semantic_segmentation"
@@ -393,6 +472,7 @@ def _fit_model(
         "batch_size": int(options["batch_size"]),
         "num_workers": num_workers,
         "persistent_workers": num_workers > 0,
+        "worker_init_fn": partial(configure_worker, level=logging.getLogger().getEffectiveLevel()),
         "listener": listener,
         "cancel_event": cancel_event,
         "log_every_n_steps": log_every_n_steps,
@@ -430,7 +510,7 @@ def _fit_model(
         )
         if "val_loss" in metrics:
             message += f"  ·  Validation loss {metrics['val_loss']:.4f}"
-        if options["monitor"] == "dice":
+        if by_dice:
             message += f"  ·  Validation Dice {metrics[monitor]:.4f}"
         _safe_status(listener, message)
 
@@ -443,11 +523,11 @@ def _fit_model(
         val_loader=val_loader,
         config=TrainerConfig(
             max_epochs=epochs,
-            device=str(options["device"]),
+            device=config["device"],
             amp="auto",
             seed=int(options["seed"]),
             monitor=monitor,
-            monitor_mode="max" if options["monitor"] == "dice" else "min",
+            monitor_mode="max" if by_dice else "min",
             output_dir=output_dir,
             log_every_n_steps=log_every_n_steps,
         ),
@@ -455,7 +535,7 @@ def _fit_model(
         callbacks=[report_epoch],
     )
 
-    _safe_status(listener, "Training...")
+    _safe_status(listener, f"Training on {describe(config['device'])}...")
     trainer.fit()
 
     if trainer.best_epoch < 0:
@@ -464,7 +544,7 @@ def _fit_model(
         )
     artifact_path = output_dir / DEFAULT_CONFIG_FILENAME
 
-    _safe_status(listener, "Training complete.")
+    _safe_status(listener, f"Training complete. Kept epoch {trainer.best_epoch} of {epochs}.")
     return {
         "artifact": str(artifact_path),
         "output_dir": str(output_dir),
@@ -514,12 +594,15 @@ def _build_model_and_export(
     model_spec: dict[str, Any],
     class_dict: dict[int, str],
     patch_size: int,
-    stride: int,
     mpp: float,
     ignore_unlabelled: bool = False,
     inference_margin: int = 0,
 ) -> tuple[nn.Module, ModelExport]:
-    """Pair the trained architecture with the exact arguments needed to reload it."""
+    """Pair the trained architecture with the exact arguments needed to reload it.
+
+    The training stride only spaces the training patches. Prediction uses its own
+    stride: whole patches for classification, overlapping tiles for segmentation.
+    """
     is_segmentation = task_type == "semantic_segmentation"
     model_type = model_spec.get(
         "model_type", "EfficientUNetTissueMaskModel" if is_segmentation else "CNNModel"
@@ -530,7 +613,7 @@ def _build_model_and_export(
         "input_resolutions": [resolution],
         "output_resolutions": [resolution],
         "patch_input_shape": [patch_size, patch_size],
-        "stride_shape": [stride, stride],
+        "stride_shape": [patch_size, patch_size],
     }
 
     if inference_margin and model_type != "CompactUNet":
@@ -555,15 +638,13 @@ def _build_model_and_export(
                 "inference_margin": inference_margin,
             }
             model = CompactUNet(**model_kwargs)
-            io_kwargs["stride_shape"] = [output_size, output_size]
         elif model_type == "EfficientUNetTissueMaskModel":
             if patch_size < 32 or patch_size % 32:
                 raise ValueError("Efficient U-Net needs a patch size divisible by 32.")
             model = EfficientUNetTissueMaskModel(**model_kwargs)
-            # Sparse training grids are valid, but inference must cover every pixel.
-            io_kwargs["stride_shape"] = [min(stride, output_size)] * 2
         else:
             raise ValueError(f"Unsupported segmentation model_type: {model_type}")
+        io_kwargs["stride_shape"] = [prediction_stride(output_size)] * 2
         ioconfig = IOSegmentorConfig(
             **io_kwargs,
             patch_output_shape=[output_size, output_size],
@@ -575,9 +656,9 @@ def _build_model_and_export(
         if model_type == "CNNModel":
             model = CNNModel(**model_kwargs)
         elif model_type == "TimmModel":
-            model = TimmModel(**model_kwargs, pretrained=bool(model_spec.get("pretrained", False)))
-            # Reload the exported weights without fetching the initial backbone.
+            # Pretrained weights are loaded separately. The export reloads its own weights.
             model_kwargs["pretrained"] = False
+            model = TimmModel(**model_kwargs)
         else:
             raise ValueError(f"Unsupported classification model_type: {model_type}")
         # This preset scales uint8 to [0, 1] and is restored by load_trained_model.
@@ -592,6 +673,48 @@ def _build_model_and_export(
     )
 
 
+def prediction_stride(output_size: int) -> int:
+    """Overlap neighbouring prediction tiles by about an eighth.
+
+    TIAToolbox's own segmentation models overlap their tiles in the same way:
+    averaging the overlap can reduce visible seams along tile edges.
+    """
+    return output_size - max(1, output_size // 8)
+
+
+def _load_pretrained_backbone(model: nn.Module, model_type: str, backbone: str) -> str | None:
+    """Start from ImageNet features, which small pathology datasets need.
+
+    Returns a warning for the preview instead of failing when the weights cannot
+    be downloaded, for example offline.
+    """
+    from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
+    from httpx import TransportError
+
+    # The private builders give exactly the layer layout of model.feat_extract.
+    from tiatoolbox.models.architecture.vanilla import (
+        _get_architecture,
+        _get_timm_architecture,
+    )
+
+    try:
+        if model_type == "TimmModel":
+            source = _get_timm_architecture(backbone, pretrained=True)
+        else:
+            source = _get_architecture(backbone, weights="DEFAULT")
+    except (URLError, ConnectionError, TimeoutError, TransportError, HfHubHTTPError, LocalEntryNotFoundError) as exc:
+        logger.warning("Could not load ImageNet weights for %s", backbone, exc_info=True)
+        return (
+            f"ImageNet weights for {backbone} could not be loaded ({type(exc).__name__}), "
+            "so the model starts from random weights and needs more data to learn. "
+            "Check the internet connection to use pretrained weights."
+        )
+    # A parameter mismatch can copy some layers before raising. Never train
+    # that partially initialised model or describe it as a random start.
+    model.feat_extract.load_state_dict(source.state_dict())
+    return None
+
+
 def _parse_slides(payload: list[dict[str, Any]]) -> list[_SlideSpec]:
     slides = [
         _SlideSpec(
@@ -601,12 +724,20 @@ def _parse_slides(payload: list[dict[str, Any]]) -> list[_SlideSpec]:
             split=str(item["split"]),
             origin_x=float(item.get("origin_x", 0.0) or 0.0),
             origin_y=float(item.get("origin_y", 0.0) or 0.0),
+            mpp=pixel_size(item.get("mpp")),
         )
         for item in payload
     ]
     if not slides:
         raise ValueError("Training request contains no slides.")
     return slides
+
+
+def _open_slide(slide: _SlideSpec) -> WSIReader:
+    """Use QuPath's pixel size only where the checked file recorded none."""
+    if slide.mpp is None:
+        return WSIReader.open(slide.wsi_path)
+    return WSIReader.open(slide.wsi_path, **reader_kwargs(slide.mpp))
 
 
 def _safe_store_stem(slide: _SlideSpec, index: int) -> str:
@@ -667,25 +798,38 @@ def _build_stores(
     return stores
 
 
-def _validate_patch_size_against_slides(
+def _check_slides(
     slides: list[_SlideSpec],
     *,
     patch_size: int,
     mpp: float,
     cancel_event: Any = None,
-) -> None:
+) -> list[_SlideSpec]:
+    """Check each image's pixel size and its size at the training resolution.
+
+    Returns the slides with QuPath's pixel size kept only for files that record
+    none of their own, such as PNG, JPEG and untiled TIFF tiles.
+    """
+    checked: list[_SlideSpec] = []
     too_small: list[str] = []
     for slide in slides:
         _check_cancelled(cancel_event)
         with WSIReader.open(slide.wsi_path) as reader:
-            source_mpp = np.asarray(reader.info.mpp, dtype=float)
-            if not np.all(np.isfinite(source_mpp) & (source_mpp > 0)):
-                raise ValueError(
-                    f"TIAToolbox could not read a valid pixel size (MPP) from {slide.name}. "
-                    "Use an image with the original pixel size embedded in the file. "
-                    "The training resolution and QuPath-only calibration cannot supply it."
-                )
-            width, height = reader.slide_dimensions(resolution=mpp, units="mpp")
+            own_mpp = valid_mpp(reader.info.mpp)
+            if own_mpp:
+                width, height = reader.slide_dimensions(resolution=mpp, units="mpp")
+        if own_mpp:
+            slide = replace(slide, mpp=None)
+        elif slide.mpp is None:
+            raise ValueError(
+                f"{slide.name} has no pixel size (MPP) in its file or in QuPath. "
+                "Set the pixel width and height in QuPath's Image tab, save the image, "
+                "then try again."
+            )
+        else:
+            with _open_slide(slide) as reader:
+                width, height = reader.slide_dimensions(resolution=mpp, units="mpp")
+        checked.append(slide)
         if patch_size <= width and patch_size <= height:
             continue
         too_small.append(
@@ -694,7 +838,7 @@ def _validate_patch_size_against_slides(
         )
 
     if not too_small:
-        return
+        return checked
 
     examples = "\n".join(f"- {example}" for example in too_small[:5])
     extra = ""
@@ -710,12 +854,32 @@ def _validate_patch_size_against_slides(
 class _ProgressCoverageBuilder(CoverageClassTargetBuilder):
     """Report the one-off grid scan. Only the ordinary task builder reaches workers."""
 
-    def __init__(self, count: int, listener: Any, cancel_event: Any, **kwargs: Any) -> None:
+    def __init__(
+        self, validation: np.ndarray, listener: Any, cancel_event: Any,
+        mask_builder: MaskTargetBuilder | None, **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
-        self.total = count
+        self.validation = validation
+        self.mask_builder = mask_builder
+        self.mask_labels: dict[str, set[int]] = {"training": set(), "validation": set()}
+        self.total = len(validation)
         self.done = 0
         self.listener = listener
         self.cancel_event = cancel_event
+
+    def build_target(self, annotations, patch_bounds, output_shape) -> int:
+        label = super().build_target(annotations, patch_bounds, output_shape)
+        if self.mask_builder is not None and label != self.default_label:
+            # compute_targets visits the grid in order. Only render masks that
+            # could establish a new class, using the annotations already queried.
+            seen = self.mask_labels["validation" if self.validation[self.done] else "training"]
+            if len(seen) < len(self.class_mapping) and any(
+                self.class_mapping.get(a.properties.get(self.class_property)) not in seen
+                for a in annotations.values()
+            ):
+                mask = self.mask_builder.build_target(annotations, patch_bounds, output_shape)
+                seen.update(int(i) for i in np.unique(mask) if i != self.mask_builder.default_label)
+        return label
 
     def create_target(self, **kwargs: Any) -> int:
         _check_cancelled(self.cancel_event)
@@ -724,6 +888,29 @@ class _ProgressCoverageBuilder(CoverageClassTargetBuilder):
         if self.done % 100 == 0 or self.done == self.total:
             _safe_status(self.listener, f"Measuring patch coverage {self.done}/{self.total}")
         return target
+
+
+class _SlideDataset(SlideAnnotationPatchDataset):
+    """Keep file paths and calibration in the worker snapshot, never decoded tiles."""
+
+    def __init__(self, slides: list[_SlideSpec], **kwargs: Any) -> None:
+        self._calibration = {i: slide.mpp for i, slide in enumerate(slides) if slide.mpp}
+        if self._calibration:
+            # VirtualWSIReader retains the whole RGB image. Bound this per worker.
+            kwargs["cache_size"] = 2
+        super().__init__(slide_inputs=[slide.wsi_path for slide in slides], **kwargs)
+
+    def _get_reader(self, index: int) -> WSIReader:
+        mpp = self._calibration.get(index)
+        if mpp is None:
+            return super()._get_reader(index)
+        # Use TIAToolbox's process-local LRU so close(), fork and spawn all
+        # treat calibrated and ordinary readers identically.
+        return _cache_resource(
+            self._reader_cache, index,
+            lambda: WSIReader.open(self.slide_inputs[index], **reader_kwargs(mpp)),
+            self.cache_size,
+        )
 
 
 def _training_subsets(
@@ -741,10 +928,11 @@ def _training_subsets(
     transform = get_augmentation(augmentation) if augmentation != "none" else None
     has_validation = any(slide.split == "val" for slide in slides)
 
-    def grid(group: list[_SlideSpec], paths: list[Path]) -> SlideAnnotationPatchDataset:
+    def grid(indices: list[int]) -> SlideAnnotationPatchDataset:
         _check_cancelled(cancel_event)
-        return SlideAnnotationPatchDataset(
-            slide_inputs=[slide.wsi_path for slide in group],
+        paths = [stores[i] for i in indices]
+        return _SlideDataset(
+            slides=[slides[i] for i in indices],
             annotation_stores=paths,
             target_builder=target_builder,
             preproc=preproc,
@@ -760,13 +948,16 @@ def _training_subsets(
 
     if balanced:
         _safe_status(listener, "Building the patch grid...")
-        dataset = grid(slides, stores)
-        # Grid eligibility is measured before jitter. Read only scalar coverage
-        # labels here, then rasterize dense targets on demand during training.
+        dataset = grid(list(range(len(slides))))
+        # Grid eligibility and label presence are measured before jitter.
+        val_slides = np.array([slide.split == "val" for slide in slides])
+        validation = val_slides[dataset.sample_slide_indices]
+        mask_builder = target_builder if isinstance(target_builder, MaskTargetBuilder) else None
         coverage = _ProgressCoverageBuilder(
-            len(dataset),
+            validation,
             listener,
             cancel_event,
+            mask_builder,
             class_mapping=target_builder.class_mapping,
             class_property="class",
             min_fraction=float(options["min_fraction"]),
@@ -775,12 +966,11 @@ def _training_subsets(
         )
         dominant = np.asarray(dataset.compute_targets(coverage))
         eligible = np.flatnonzero(dominant != coverage.default_label)
-        val_slides = np.array([slide.split == "val" for slide in slides])
-        is_val = val_slides[dataset.sample_slide_indices[eligible]]
+        is_val = validation[eligible]
         train_indices, val_indices = eligible[~is_val], eligible[is_val]
         if not train_indices.size or (has_validation and not val_indices.size):
             phase = "training" if not train_indices.size else "validation"
-            raise ValueError(f"No {phase} patches met the minimum class coverage.")
+            raise ValueError(f"No {phase} patches met the minimum class coverage. {_COVERAGE_ADVICE}")
         train = Subset(dataset.with_transforms(pair_transform=transform), train_indices)
         val = Subset(dataset, val_indices) if has_validation else None
         train_labels = dominant[train_indices]
@@ -793,14 +983,15 @@ def _training_subsets(
             f"and {len(val_indices)} for validation. Drawing {len(sampler)} per epoch.",
         )
         return _TrainingData(
-            train, val, sampler, len(dataset), Counter(train_labels), Counter(dominant[val_indices])
+            train, val, sampler, len(dataset), Counter(train_labels), Counter(dominant[val_indices]),
+            coverage.mask_labels if mask_builder is not None else None,
         )
 
     def capped(split: str) -> tuple[Subset, Counter[int]]:
         indices = [i for i, slide in enumerate(slides) if slide.split == split]
         group = [slides[i] for i in indices]
         paths = [stores[i] for i in indices]
-        dataset = grid(group, paths)
+        dataset = grid(indices)
         cap = int(options["max_patches_per_class_slide"])
         validation = split == "val"
         if not validation and transform is not None:
@@ -855,7 +1046,7 @@ def _capped_subset(
             f"Sampling slide {number}/{len(candidates)} from {len(indices)} candidates...",
         )
         with (
-            WSIReader.open(slides[slide_index].wsi_path) as reader,
+            _open_slide(slides[slide_index]) as reader,
             closing(SQLiteStore(stores[slide_index])) as store,
         ):
             # Only wait for classes present on this slide. Background has no cap.
@@ -893,7 +1084,9 @@ def _capped_subset(
                         remaining[label] = max(0, remaining[label] - 1)
 
     if not selected:
-        raise ValueError("No labelled patches were available after sampling.")
+        phase = "training" if slides[0].split == "train" else "validation"
+        advice = "Check the annotations and patch size." if is_segmentation else _COVERAGE_ADVICE
+        raise ValueError(f"No labelled {phase} patches were available after sampling. {advice}")
     _safe_status(
         listener,
         f"Selected {len(selected)} patches after evaluating "

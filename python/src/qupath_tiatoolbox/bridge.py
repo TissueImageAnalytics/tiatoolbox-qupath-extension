@@ -73,13 +73,14 @@ class TIATask:
                 model=model,
                 wsi_path=wsi_path,
                 save_dir=save_dir,
-                device=req.get("device", "cpu"),
+                device=req.get("device") or "auto",
                 batch_size=int(req.get("batch_size", 8)),
-                num_workers=int(req.get("num_workers", 4)),
+                num_workers=int(req.get("num_workers", -1)),
                 classes=req.get("classes"),
                 artifact_path=artifact_path,
                 auto_get_mask=bool(req.get("auto_get_mask", True)),
                 visible_bounds=req.get("visible_bounds"),
+                mpp=req.get("mpp"),
                 on_status=report,
             )
             report("Ready for import.")

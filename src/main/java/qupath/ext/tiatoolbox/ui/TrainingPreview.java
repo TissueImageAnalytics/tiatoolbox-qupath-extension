@@ -14,13 +14,15 @@ import javafx.stage.Window;
 import qupath.ext.tiatoolbox.core.TrainingRequest;
 
 import java.text.MessageFormat;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.ResourceBundle;
 
 /** Confirmation after sampling, while the sidecar still owns the prepared datasets. */
 record TrainingPreview(Map<String, Integer> train_counts, Map<String, Integer> val_counts,
-                       int train_samples, int val_samples, int draws, String count_kind, List<String> warnings) {
+                       int train_samples, int val_samples, int draws, String count_kind, List<String> warnings,
+                       String device) {
     private static final ResourceBundle RES = ResourceBundle.getBundle("qupath.ext.tiatoolbox.ui.strings");
 
     static TrainingPreview parse(String json) {
@@ -67,8 +69,14 @@ record TrainingPreview(Map<String, Integer> train_counts, Map<String, Integer> v
         }
         if (options.include_predictions()) content.getChildren().add(label(text("predictions")));
         content.getChildren().add(label(text("saved")));
-        content.getChildren().add(label(TrainingPlan.strideHint(request.model().model_type(),
-                options.patch_size(), options.stride(), options.inference_margin())));
+        boolean segmentation = "semantic_segmentation".equals(request.task_type());
+        content.getChildren().add(label(TrainingPlan.predictionHint(segmentation,
+                options.patch_size(), options.inference_margin())));
+        content.getChildren().add(label(RES.getString("training.class-ids") + ":   "
+                + classIds(request.class_mapping(), segmentation && !options.ignore_unlabelled())));
+        if (device != null && !device.isBlank()) {
+            content.getChildren().add(label(MessageFormat.format(text("device"), device)));
+        }
         for (var warning : warnings) {
             var message = label(warning);
             message.setStyle("-fx-font-weight: bold;");
@@ -77,9 +85,19 @@ record TrainingPreview(Map<String, Integer> train_counts, Map<String, Integer> v
         var scroll = new ScrollPane(content);
         scroll.setFitToWidth(true);
         scroll.setPrefViewportWidth(505);
-        scroll.setPrefViewportHeight(Math.min(470, 220 + 26 * row + 40 * warnings.size()));
+        scroll.setPrefViewportHeight(Math.min(520, 240 + 26 * row + 40 * warnings.size()));
         pane.setContent(scroll);
         return dialog.showAndWait().orElse(back) == start;
+    }
+
+    /** The model's output IDs, which scripts and exported label maps use. */
+    static String classIds(Map<String, Integer> mapping, boolean background) {
+        var ids = new ArrayList<String>();
+        if (background) ids.add("0 = Background");
+        mapping.entrySet().stream()
+                .sorted(Map.Entry.comparingByValue())
+                .forEach(entry -> ids.add(entry.getValue() + " = " + entry.getKey()));
+        return String.join(", ", ids);
     }
 
     private void addRow(GridPane table, int row, String name, String training, String validation, boolean header) {

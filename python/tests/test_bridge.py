@@ -89,7 +89,7 @@ class TestRunInferenceValidation:
         assert messages[-1] == "Checking regions"
         assert "Inference failed" not in caplog.text
 
-    @pytest.mark.parametrize(("options", "workers"), [({}, 4), ({"num_workers": 0}, 0)])
+    @pytest.mark.parametrize(("options", "workers"), [({}, -1), ({"num_workers": 0}, 0)])
     def test_training_export_needs_no_model_or_engine(self, monkeypatch, options, workers):
         task = TIATask(threading.Event())
         request = {

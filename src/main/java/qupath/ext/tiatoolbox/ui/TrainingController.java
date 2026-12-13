@@ -1,7 +1,9 @@
 package qupath.ext.tiatoolbox.ui;
 
 import javafx.application.Platform;
+import javafx.beans.property.BooleanProperty;
 import javafx.beans.property.ReadOnlyObjectProperty;
+import javafx.beans.property.SimpleBooleanProperty;
 import javafx.beans.value.ChangeListener;
 import javafx.collections.FXCollections;
 import javafx.concurrent.Task;
@@ -52,7 +54,6 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.function.Consumer;
-import java.util.stream.Collectors;
 
 /** Controller for QuPath project training. */
 public class TrainingController {
@@ -77,14 +78,14 @@ public class TrainingController {
     @FXML private Button setupButton;
     @FXML private VBox settingsBox;
     @FXML private FlowPane classBox;
-    @FXML private Label classOrderLabel;
     @FXML private Label classHint;
     @FXML private Label taskHint;
-    @FXML private Label strideHint;
+    @FXML private Label predictionHint;
     @FXML private CheckBox includePredictionsCheck;
     @FXML private TextField groupKeyField;
     @FXML private Node segmentationOptions;
-    @FXML private CheckBox ignoreUnlabelledCheck;
+    @FXML private CheckBox backgroundCheck;
+    @FXML private Label backgroundHint;
     @FXML private Node compactOptions;
     @FXML private Spinner<Integer> marginSpinner;
     @FXML private Label marginHint;
@@ -101,15 +102,18 @@ public class TrainingController {
     @FXML private Spinner<Double> validationSpinner;
     @FXML private TextField splitKeyField;
     @FXML private ChoiceBox<String> samplingChoice;
-    @FXML private Node balancedOptions;
+    @FXML private Label minFractionLabel;
     @FXML private Spinner<Double> minFractionSpinner;
+    @FXML private Label samplesLabel;
     @FXML private Spinner<Integer> samplesSpinner;
+    @FXML private Label balancedHint;
     @FXML private ChoiceBox<String> augmentationChoice;
     @FXML private Spinner<Integer> jitterSpinner;
     @FXML private ChoiceBox<String> optimizerChoice;
     @FXML private TextField weightDecayField;
     @FXML private ChoiceBox<String> schedulerChoice;
     @FXML private ChoiceBox<String> monitorChoice;
+    @FXML private CheckBox pretrainedCheck;
     @FXML private Spinner<Integer> workersSpinner;
     @FXML private TextField runNameField;
     @FXML private TextField learningRateField;
@@ -125,7 +129,12 @@ public class TrainingController {
     private Task<Map<String, TrainingProject.Counts>> scanTask;
     private Map<String, TrainingProject.Counts> classCounts = Map.of();
     private final Map<String, Boolean> selections = new HashMap<>();
+    private final BooleanProperty segmentationTask = new SimpleBooleanProperty();
+    /** The user's own choice, kept while one selected class forces Background on. */
+    private boolean backgroundChosen;
+    private boolean syncingBackground;
     private boolean strideLinked = true;
+    private String validationMonitor = "dice";
     private final TrainingHistoryReader historyReader = new TrainingHistoryReader();
     private boolean refreshAfterTraining;
     private final ChangeListener<Project<BufferedImage>> projectListener = (obs, old, project) -> {
@@ -163,7 +172,6 @@ public class TrainingController {
         cancelButton.visibleProperty().bind(cancelButton.disableProperty().not());
         progressBar.visibleProperty().bind(cancelButton.visibleProperty());
         classHint.managedProperty().bind(classHint.textProperty().isNotEmpty());
-        classOrderLabel.managedProperty().bind(classOrderLabel.textProperty().isNotEmpty());
         includePredictionsCheck.visibleProperty().bind(includePredictionsCheck.disableProperty().not());
         includePredictionsCheck.managedProperty().bind(includePredictionsCheck.visibleProperty());
         statusLabel.visibleProperty().bind(setupTab.selectedProperty().or(statusLabel.textProperty().isNotEmpty()));
@@ -178,11 +186,7 @@ public class TrainingController {
                 progressBar.setProgress((double) history.latest().number() / history.totalEpochs());
             }
         });
-        taskChoice.setItems(FXCollections.observableArrayList(
-                RES.getString("training.task.patch-classification"),
-                RES.getString("training.task.semantic-segmentation")
-        ));
-        taskChoice.getSelectionModel().selectFirst();
+        setChoices(taskChoice, TASK_PATCH_CLASSIFICATION, TASK_SEMANTIC_SEGMENTATION);
         taskChoice.valueProperty().addListener(
                 (obs, old, selected) -> updateTaskOptions());
         deviceChoice.setItems(FXCollections.observableArrayList("auto", "cpu"));
@@ -198,7 +202,7 @@ public class TrainingController {
         TrainingNumber.integer(seedSpinner, "training.seed", 0, Integer.MAX_VALUE, 1, 1);
         TrainingNumber.decimal(validationSpinner, "training.validation", 0, 90, 20, 5);
         TrainingNumber.integer(marginSpinner, "training.margin", 0, 1023, 0, 8);
-        TrainingNumber.decimal(minFractionSpinner, "training.min-fraction", 0, 1, 0.05, 0.01);
+        TrainingNumber.decimal(minFractionSpinner, "training.min-fraction", 0, 1, 0.5, 0.01);
         TrainingNumber.integer(samplesSpinner, "training.samples", 1, Integer.MAX_VALUE, 384, 16);
         TrainingNumber.integer(jitterSpinner, "training.jitter", 0, Integer.MAX_VALUE, 0, 1);
         TrainingNumber.integer(workersSpinner, "training.workers", 0, 128, 4, 1);
@@ -220,32 +224,45 @@ public class TrainingController {
         backboneChoice.valueProperty().addListener((obs, old, backbone) -> {
             var factory = (SpinnerValueFactory.IntegerSpinnerValueFactory) patchSizeSpinner.getValueFactory();
             factory.setAmountToStepBy(COMPACT_UNET.equals(backbone) ? 8 : isSegmentation() ? 32 : 16);
-            updateStrideHint();
+            updatePredictionHint();
         });
 
         setChoices(samplingChoice, "capped", "balanced");
         setChoices(augmentationChoice, "light", "none");
         setChoices(optimizerChoice, "adam", "adamw");
         setChoices(schedulerChoice, "none", "cosine");
-        setChoices(monitorChoice, "loss", "dice");
-        for (var section : List.of(segmentationOptions, compactOptions, balancedOptions)) {
-            section.managedProperty().bind(section.visibleProperty());
+        setChoices(monitorChoice, "dice", "loss");
+        pretrainedCheck.visibleProperty().bind(segmentationTask.not());
+        pretrainedCheck.managedProperty().bind(pretrainedCheck.visibleProperty());
+        var balanced = samplingChoice.valueProperty().isEqualTo("balanced");
+        // A classification patch takes its dominant class's label, so its coverage matters in both modes.
+        var minFraction = balanced.or(segmentationTask.not());
+        for (var node : List.of(samplesLabel, samplesSpinner, balancedHint)) node.visibleProperty().bind(balanced);
+        minFractionLabel.visibleProperty().bind(minFraction);
+        minFractionSpinner.visibleProperty().bind(minFraction);
+        for (var node : List.of(segmentationOptions, compactOptions, samplesLabel, samplesSpinner, balancedHint,
+                minFractionLabel, minFractionSpinner)) {
+            node.managedProperty().bind(node.visibleProperty());
         }
         compactOptions.visibleProperty().bind(backboneChoice.valueProperty().isEqualTo(COMPACT_UNET));
-        balancedOptions.visibleProperty().bind(samplingChoice.valueProperty().isEqualTo("balanced"));
-        maxPatchesSpinner.disableProperty().bind(balancedOptions.visibleProperty());
-        splitKeyField.textProperty().addListener((obs, old, key) -> validationSpinner.setDisable(!key.isBlank()));
-        ignoreUnlabelledCheck.selectedProperty().addListener((obs, old, selected) -> updateTrainAvailability());
+        maxPatchesSpinner.disableProperty().bind(balanced);
+        splitKeyField.textProperty().addListener((obs, old, key) -> {
+            validationSpinner.setDisable(!key.isBlank());
+            updateMonitor();
+        });
+        validationSpinner.valueProperty().addListener((obs, old, value) -> updateMonitor());
+        backgroundCheck.selectedProperty().addListener((obs, old, selected) -> {
+            if (!syncingBackground) backgroundChosen = selected;
+            updateTrainAvailability();
+        });
         includePredictionsCheck.selectedProperty().addListener((obs, old, selected) -> showClasses());
         patchSizeSpinner.valueProperty().addListener((obs, old, size) -> {
             if (strideLinked) strideSpinner.getValueFactory().setValue(size);
-            updateStrideHint();
+            updatePredictionHint();
         });
-        strideSpinner.valueProperty().addListener((obs, old, stride) -> {
-            strideLinked = stride.equals(patchSizeSpinner.getValue());
-            updateStrideHint();
-        });
-        marginSpinner.valueProperty().addListener((obs, old, margin) -> updateStrideHint());
+        strideSpinner.valueProperty().addListener((obs, old, stride) ->
+                strideLinked = stride.equals(patchSizeSpinner.getValue()));
+        marginSpinner.valueProperty().addListener((obs, old, margin) -> updatePredictionHint());
         updateTaskOptions();
     }
 
@@ -253,7 +270,12 @@ public class TrainingController {
     private static void setChoices(ChoiceBox<String> choice, String... keys) {
         choice.setConverter(new StringConverter<>() {
             @Override public String toString(String key) {
-                return key == null ? "" : RES.getString("training.choice." + key);
+                return switch (key) {
+                    case null -> "";
+                    case TASK_PATCH_CLASSIFICATION, TASK_SEMANTIC_SEGMENTATION ->
+                            RES.getString("training.task." + key.replace('_', '-'));
+                    default -> RES.getString("training.choice." + key);
+                };
             }
 
             @Override public String fromString(String text) {
@@ -264,16 +286,15 @@ public class TrainingController {
         choice.getSelectionModel().selectFirst();
     }
 
-    private void updateStrideHint() {
+    private void updatePredictionHint() {
         var backbone = backboneChoice.getValue();
         if (backbone == null) return;
         int size = patchSizeSpinner.getValue();
-        int margin = marginSpinner.getValue();
+        int margin = COMPACT_UNET.equals(backbone) ? marginSpinner.getValue() : 0;
         int output = size - 2 * margin;
         marginHint.setText(output > 0 ? MessageFormat.format(RES.getString("training.margin-hint"), output)
                 : RES.getString("training.error.margin"));
-        strideHint.setText(TrainingPlan.strideHint(parseBackbone(backbone).model_type(),
-                size, strideSpinner.getValue(), margin));
+        predictionHint.setText(TrainingPlan.predictionHint(isSegmentation(), size, margin));
     }
 
     @FXML
@@ -300,6 +321,11 @@ public class TrainingController {
 
     private void showRun(Path directory, boolean live) {
         statusLabel.setText("");
+        showResults(directory, live);
+    }
+
+    /** Training status stays bound to the running task, so leave the label alone. */
+    private void showResults(Path directory, boolean live) {
         results.reset(directory, live);
         tabs.getSelectionModel().select(resultsTab);
         resultsScroll.setVvalue(0);
@@ -337,7 +363,8 @@ public class TrainingController {
         var task = new TrainingTask(settings);
         currentTask = task;
         setRunning(true);
-        showRun(settings.directory(), true);
+        // Stay on Setup while sampling. The results open once the user starts training from the review.
+        statusLabel.setText(RES.getString("training.status.sampling"));
         progressBar.setProgress(ProgressBar.INDETERMINATE_PROGRESS);
         var th = new Thread(task, "tiatoolbox-training");
         th.setDaemon(true);
@@ -351,7 +378,6 @@ public class TrainingController {
         }
         classCounts = Map.of();
         classBox.getChildren().clear();
-        classOrderLabel.setText("");
         includePredictionsCheck.setDisable(true);
         trainButton.setDisable(true);
         classHint.setText("");
@@ -411,15 +437,24 @@ public class TrainingController {
         updateTrainAvailability();
     }
 
+    private void updateMonitor() {
+        if (!monitorChoice.isDisable()) validationMonitor = monitorChoice.getValue();
+        boolean canChoose = isSegmentation()
+                && (validationSpinner.getValue() > 0 || !splitKeyField.getText().isBlank());
+        monitorChoice.setDisable(!canChoose);
+        monitorChoice.setValue(canChoose ? validationMonitor : "loss");
+    }
+
     private void updateTaskOptions() {
         boolean segmentation = isSegmentation();
+        segmentationTask.set(segmentation);
         taskHint.setText(RES.getString(segmentation ? "training.task.pixel-hint" : "training.task.patch-hint"));
         segmentationOptions.setVisible(segmentation);
-        monitorChoice.setDisable(!segmentation);
+        updateMonitor();
+        minFractionSpinner.getValueFactory().setValue(segmentation ? 0.05 : 0.5);
         if (segmentation) {
             backboneChoice.setItems(FXCollections.observableArrayList(EFFICIENT_UNET, COMPACT_UNET));
         } else {
-            monitorChoice.setValue("loss");
             backboneChoice.setItems(FXCollections.observableArrayList(
                     "CNNModel:resnet18",
                     "CNNModel:resnet34",
@@ -430,6 +465,7 @@ public class TrainingController {
             ));
         }
         backboneChoice.getSelectionModel().selectFirst();
+        updatePredictionHint();
         updateTrainAvailability();
     }
 
@@ -470,8 +506,9 @@ public class TrainingController {
             TrainingNumber.commit(spinner);
         }
         if (splitKey.isEmpty()) TrainingNumber.commit(validationSpinner);
+        boolean minFraction = balanced || !isSegmentation();
+        if (minFraction) TrainingNumber.commit(minFractionSpinner);
         if (balanced) {
-            TrainingNumber.commit(minFractionSpinner);
             TrainingNumber.commit(samplesSpinner);
         } else {
             TrainingNumber.commit(maxPatchesSpinner);
@@ -493,7 +530,7 @@ public class TrainingController {
                         splitKey, groupKeyField.getText().trim()),
                 new Options.Labels(ignoreUnlabelled(), includePredictionsCheck.isSelected()),
                 new Options.Sampling(samplingChoice.getValue(), maxPatchesSpinner.getValue(), 0.01,
-                        balanced ? minFractionSpinner.getValue() : 0.0, samplesSpinner.getValue()),
+                        minFraction ? minFractionSpinner.getValue() : 0.0, samplesSpinner.getValue()),
                 new Options.Augmentation(augmentationChoice.getValue(), jitterSpinner.getValue()),
                 new Options.Optimization(optimizerChoice.getValue(), learningRate, weightDecay,
                         schedulerChoice.getValue(), monitorChoice.getValue()));
@@ -513,15 +550,33 @@ public class TrainingController {
     }
 
     private String selectedTaskType() {
-        return isSegmentation() ? TASK_SEMANTIC_SEGMENTATION : TASK_PATCH_CLASSIFICATION;
+        return taskChoice.getValue();
     }
 
     private boolean isSegmentation() {
-        return RES.getString("training.task.semantic-segmentation").equals(taskChoice.getValue());
+        return TASK_SEMANTIC_SEGMENTATION.equals(selectedTaskType());
     }
 
+    /** Segmentation learns only annotated pixels unless they are treated as Background. */
     private boolean ignoreUnlabelled() {
-        return isSegmentation() && ignoreUnlabelledCheck.isSelected();
+        return isSegmentation() && !backgroundCheck.isSelected();
+    }
+
+    /**
+     * Without Background, segmentation needs two classes to learn anything. With one
+     * class selected, force Background on, but restore the user's choice afterwards.
+     */
+    private void syncBackgroundOption() {
+        long selected = classBox.getChildren().stream()
+                .filter(node -> node instanceof CheckBox box && box.isSelected())
+                .count();
+        boolean single = selected < 2;
+        syncingBackground = true;
+        backgroundCheck.setSelected(single || backgroundChosen);
+        syncingBackground = false;
+        backgroundCheck.setDisable(single);
+        backgroundHint.setText(RES.getString(single ? "training.background-single"
+                : backgroundCheck.isSelected() ? "training.background-hint" : "training.background-ignore"));
     }
 
     private String classIssue(Map<String, Integer> mapping) {
@@ -537,19 +592,12 @@ public class TrainingController {
     }
 
     private void updateTrainAvailability() {
+        syncBackgroundOption();
         var mapping = selectedClassMapping();
         boolean hasProject = projectProperty != null && projectProperty.get() != null;
         String issue = scanTask == null && hasProject ? classIssue(mapping) : "";
         classHint.setText(issue.isEmpty() ? "" : RES.getString(issue));
         trainButton.setDisable(currentTask != null || !hasProject || scanTask != null || !issue.isEmpty());
-        String classes = mapping.entrySet().stream()
-                .map(entry -> entry.getValue() + " = " + entry.getKey())
-                .collect(Collectors.joining(", "));
-        if (isSegmentation() && !ignoreUnlabelled() && !mapping.isEmpty()) {
-            classes = "0 = Background, " + classes;
-        }
-        classOrderLabel.setText(classes.isEmpty() || !issue.isEmpty() ? ""
-                : RES.getString("training.class-ids") + "   " + classes);
     }
 
     private Map<String, Integer> selectedClassMapping() {
@@ -569,7 +617,8 @@ public class TrainingController {
         var parts = value.split(":", 2);
         var type = parts.length > 0 ? parts[0] : "CNNModel";
         var backbone = parts.length > 1 ? parts[1] : "resnet18";
-        return new TrainingRequest.ModelSpec(type, backbone, false);
+        boolean classifier = type.equals("CNNModel") || type.equals("TimmModel");
+        return new TrainingRequest.ModelSpec(type, backbone, classifier && pretrainedCheck.isSelected());
     }
 
     private Path trainingRoot() {
@@ -604,7 +653,8 @@ public class TrainingController {
     private final class TrainingTask extends Task<TrainingResponse> {
         private final TrainingProject.Settings settings;
         private volatile boolean stopping;
-        private volatile boolean declined;
+        /** Set once the user starts training from the review, when the results open. */
+        private volatile boolean reviewed;
         private volatile TrainingRequest request;
 
         TrainingTask(TrainingProject.Settings settings) {
@@ -625,6 +675,7 @@ public class TrainingController {
 
         @Override
         protected TrainingResponse call() throws Exception {
+            updateMessage(RES.getString("training.status.sampling"));
             try {
                 request = TrainingProject.export(settings, message -> {
                     if (stopping) throw new CancellationException();
@@ -657,12 +708,14 @@ public class TrainingController {
                         owner = stage.getOwner();
                         if (owner == null || !owner.isShowing()) return false;
                     }
-                    return preview.confirm(owner, request);
+                    if (!preview.confirm(owner, request)) return false;
+                    reviewed = true;
+                    showResults(settings.directory(), true);
+                    return true;
                 });
                 Platform.runLater(confirm);
                 try {
                     if (confirm.get()) return true;
-                    declined = !stopping;
                     stopping = true;
                     return false;
                 } catch (InterruptedException e) {
@@ -691,7 +744,8 @@ public class TrainingController {
         @Override
         protected void succeeded() {
             statusLabel.textProperty().unbind();
-            statusLabel.setText(RES.getString("training.status.done"));
+            statusLabel.setText(MessageFormat.format(RES.getString("training.status.done"),
+                    getValue().best_epoch(), settings.options().epochs()));
             progressBar.setProgress(1.0);
             setRunning(false);
             readHistory(settings.directory(), false, false);
@@ -706,8 +760,7 @@ public class TrainingController {
                     ex == null ? "unknown" : ex.getMessage()));
             progressBar.setProgress(0.0);
             setRunning(false);
-            readHistory(settings.directory(), false, true);
-            if (request == null) onSetup();
+            afterStop();
             Dialogs.showErrorMessage(RES.getString("training.title"), ex);
         }
 
@@ -717,8 +770,16 @@ public class TrainingController {
             statusLabel.setText(RES.getString("training.status.cancelled"));
             progressBar.setProgress(0.0);
             setRunning(false);
-            readHistory(settings.directory(), false, true);
-            if (declined) onSetup();
+            afterStop();
+        }
+
+        /** Show any completed epochs, or return to Setup if training never started. */
+        private void afterStop() {
+            if (reviewed) {
+                readHistory(settings.directory(), false, true);
+            } else {
+                onSetup();
+            }
         }
     }
 

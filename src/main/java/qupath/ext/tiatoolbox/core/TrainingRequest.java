@@ -21,14 +21,25 @@ public record TrainingRequest(
         return GSON.toJson(this);
     }
 
+    /**
+     * @param mpp QuPath's pixel width and height in microns, or null. Python uses it
+     *            only for files that record no pixel size, such as PNG or JPEG tiles.
+     */
     public record Slide(
             String name,
             String wsi_path,
             String geojson_path,
             String split,
             double origin_x,
-            double origin_y
-    ) {}
+            double origin_y,
+            List<Double> mpp
+    ) {
+        /** Earlier signature, without a pixel size. */
+        public Slide(String name, String wsi_path, String geojson_path, String split,
+                     double origin_x, double origin_y) {
+            this(name, wsi_path, geojson_path, split, origin_x, origin_y, null);
+        }
+    }
 
     public record ModelSpec(
             String model_type,

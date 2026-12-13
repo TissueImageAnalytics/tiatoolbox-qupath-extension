@@ -47,6 +47,17 @@ class TrainingRequestTest {
     }
 
     @Test
+    void slidesCarryQuPathsPixelSizeOnlyWhenCalibrated() {
+        var calibrated = new TrainingRequest.Slide("tile", "tile.png", "tile.geojson", "train", 0, 0,
+                List.of(0.5, 0.25));
+        var json = JsonParser.parseString(new com.google.gson.Gson().toJson(calibrated)).getAsJsonObject();
+        assertEquals(0.5, json.getAsJsonArray("mpp").get(0).getAsDouble());
+        assertEquals(0.25, json.getAsJsonArray("mpp").get(1).getAsDouble());
+        var original = new TrainingRequest.Slide("slide", "slide.svs", "slide.geojson", "val", 1, 2);
+        assertFalse(JsonParser.parseString(new com.google.gson.Gson().toJson(original)).getAsJsonObject().has("mpp"));
+    }
+
+    @Test
     void serializesTheResolvedSplitAndTrainingAndInferenceSettings() {
         var options = new TrainingRequest.Options("cpu", 2, 4, 1e-3, 128, 96, 2.0, 0.2, 250, 7, 0.01, 10,
                 "fold", true, "balanced", 0.07, 512, "light", 8, "adamw", 1e-4, "cosine", "dice", 0, 16,

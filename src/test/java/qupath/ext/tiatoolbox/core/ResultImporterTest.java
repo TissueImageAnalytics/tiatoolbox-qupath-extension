@@ -5,6 +5,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import qupath.lib.images.ImageData;
 import qupath.lib.images.servers.CroppedImageServer;
+import qupath.lib.images.servers.ImageServers;
+import qupath.lib.images.servers.RotatedImageServer;
 import qupath.lib.images.servers.WrappedBufferedImageServer;
 import qupath.lib.io.PathIO;
 import qupath.lib.objects.PathObject;
@@ -23,9 +25,50 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ResultImporterTest {
+
+    @Test
+    void rotationInsideCropOrGeneratedPyramidIsRejected() throws Exception {
+        var pixels = new BufferedImage(500, 400, BufferedImage.TYPE_INT_RGB);
+        try (var source = new WrappedBufferedImageServer("test", pixels)) {
+            var rotated = new RotatedImageServer(source, RotatedImageServer.Rotation.ROTATE_90);
+            var cropped = new CroppedImageServer(rotated, ImageRegion.createInstance(10, 20, 100, 100, 0, 0));
+            var pyramid = ImageServers.pyramidalize(rotated, 1, 2, 4);
+            for (var server : List.of(rotated, cropped, pyramid)) {
+                var ex = assertThrows(IllegalStateException.class,
+                        () -> ImageServerCoordinates.displayRegionInFullSlideCoordinates(server, "Slide A"));
+                assertTrue(ex.getMessage().contains("Slide A"));
+                assertTrue(ex.getMessage().contains("RotatedImageServer"));
+                assertThrows(IllegalStateException.class,
+                        () -> ImageServerCoordinates.displayOriginInFullSlideCoordinates(server));
+            }
+        }
+    }
+
+    @Test
+    void nestedCropOffsetsSurviveAPyramidAndPredictionImport(@TempDir Path dir) throws Exception {
+        var source = new WrappedBufferedImageServer("test", new BufferedImage(500, 400, BufferedImage.TYPE_INT_RGB));
+        var first = new CroppedImageServer(source, ImageRegion.createInstance(30, 50, 300, 300, 0, 0));
+        var crop = new CroppedImageServer(ImageServers.pyramidalize(first, 1, 2, 4),
+                ImageRegion.createInstance(10, 20, 100, 90, 0, 0));
+        try (var image = new ImageData<>(crop)) {
+            assertEquals(new ImageServerCoordinates.DisplayRegion(40, 70, 100, 90, true),
+                    ImageServerCoordinates.displayRegionInFullSlideCoordinates(crop));
+            var file = dir.resolve("nested.geojson");
+            Files.writeString(file, """
+                    {"type":"FeatureCollection","features":[
+                      {"type":"Feature","properties":{"objectType":"annotation"},
+                       "geometry":{"type":"Point","coordinates":[47,83]}}]}
+                    """);
+            var roi = ResultImporter.readPredictions(image, List.of(file.toString()), "test", "run")
+                    .getFirst().getROI();
+            assertEquals(7, roi.getCentroidX());
+            assertEquals(13, roi.getCentroidY());
+        }
+    }
 
     @Test
     void predictionImportPreservesAncestryAndMarksOnlyNewObjects(@TempDir Path dir) throws Exception {

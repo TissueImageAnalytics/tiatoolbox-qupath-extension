@@ -24,7 +24,7 @@ if (project == null) {
 
 def runner = TIAToolbox.builder()
         .model("resnet18-kather100k")
-        .device("cpu")
+        .device("auto")
         .batchSize(8)
         .build()
 

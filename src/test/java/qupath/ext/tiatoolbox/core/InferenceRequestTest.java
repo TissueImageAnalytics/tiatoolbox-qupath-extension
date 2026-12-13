@@ -64,5 +64,16 @@ class InferenceRequestTest {
         assertFalse(json.has("classes"));
         assertFalse(json.has("artifact_path"));
         assertFalse(json.has("visible_bounds"));
+        assertFalse(json.has("mpp"));
+    }
+
+    @Test
+    void pixelSizeIsSentAsWidthAndHeightInMicrons() {
+        var req = new InferenceRequest("patch_predictor", "model", "/tiles/a.png", "/tmp/out", "auto", 8, 4,
+                null, null, false, null, List.of(0.5, 0.5));
+        var json = JsonParser.parseString(req.toJson()).getAsJsonObject();
+        assertEquals(2, json.getAsJsonArray("mpp").size());
+        assertEquals(0.5, json.getAsJsonArray("mpp").get(1).getAsDouble());
+        assertEquals("auto", json.get("device").getAsString());
     }
 }

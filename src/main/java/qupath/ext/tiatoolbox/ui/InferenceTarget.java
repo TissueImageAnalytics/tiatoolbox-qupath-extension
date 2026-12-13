@@ -8,6 +8,7 @@ import qupath.lib.gui.QuPathGUI;
 import qupath.lib.images.ImageData;
 import qupath.lib.objects.PathObject;
 import qupath.lib.objects.PathObjectTools;
+import qupath.lib.objects.classes.PathClass;
 import qupath.lib.projects.Project;
 import qupath.lib.projects.ProjectImageEntry;
 
@@ -16,6 +17,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -43,7 +45,7 @@ public final class InferenceTarget {
     }
 
     static InferenceTarget current(QuPathGUI gui, ImageData<BufferedImage> current, List<PathObject> previous) {
-        return new InferenceTarget(gui, null, null, current, previous);
+        return new InferenceTarget(gui, gui == null ? null : gui.getProject(), null, current, previous);
     }
 
     /** Offer only tagged runs for this model, never matching on class or geometry. */
@@ -127,15 +129,36 @@ public final class InferenceTarget {
             if (!replace.isEmpty()) hierarchy.removeObjects(replace, true);
         }
         if (entry != null && count > 0) entry.saveImageData(image);
+        if (count > 0) addToClassList(predictions);
+    }
+
+    /** List predicted classes in QuPath, which saves the list with the project, so users can recolour or hide them. */
+    private void addToClassList(List<PathObject> predictions) {
+        if (gui == null) return;
+        var classes = new LinkedHashSet<PathClass>();
+        for (var obj : predictions) {
+            var pathClass = obj.getPathClass();
+            if (pathClass != null && pathClass != PathClass.NULL_CLASS) classes.add(pathClass);
+        }
+        if (classes.isEmpty()) return;
+        Runnable update = () -> {
+            // A batch save can finish after the user switched projects.
+            if (gui.getProject() != project) return;
+            var available = gui.getAvailablePathClasses();
+            var missing = classes.stream().filter(pathClass -> !available.contains(pathClass)).toList();
+            if (!missing.isEmpty()) available.addAll(missing);
+        };
+        if (Platform.isFxApplicationThread()) update.run();
+        else Platform.runLater(update);
     }
 
     private ImageData<BufferedImage> viewerImage() throws IOException {
+        if (gui.getProject() != project) throw new IOException("The active project changed.");
         if (entry == null) {
             if (gui.getAllViewers().stream().noneMatch(viewer -> viewer.getImageData() == current))
                 throw new IOException("The selected image is no longer open.");
             return current;
         }
-        if (gui.getProject() != project) throw new IOException("The active project changed.");
         ImageData<BufferedImage> open = null;
         for (var viewer : gui.getAllViewers()) {
             var image = viewer.getImageData();

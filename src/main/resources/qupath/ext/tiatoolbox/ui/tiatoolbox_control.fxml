@@ -141,7 +141,9 @@
 
         <Label text="%ui.device" GridPane.rowIndex="0" GridPane.columnIndex="0"/>
         <ChoiceBox fx:id="deviceChoice" maxWidth="Infinity"
-                   GridPane.rowIndex="0" GridPane.columnIndex="1"/>
+                   GridPane.rowIndex="0" GridPane.columnIndex="1">
+            <tooltip><Tooltip text="%ui.device-hint"/></tooltip>
+        </ChoiceBox>
         <Label text="%ui.batch-size" GridPane.rowIndex="0" GridPane.columnIndex="2"/>
         <Spinner fx:id="batchSpinner" editable="true" prefWidth="80.0"
                  GridPane.rowIndex="0" GridPane.columnIndex="3">

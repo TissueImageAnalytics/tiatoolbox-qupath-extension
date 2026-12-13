@@ -117,6 +117,14 @@ class TrainingPlanTest {
     }
 
     @Test
+    void oneImageRequiresAnExplicitTrainingOnlySplit() {
+        var inputs = List.of(image("one", "train"));
+        assertThrows(IllegalArgumentException.class, () -> TrainingPlan.split(inputs, "", 0.2, 1, false));
+        assertEquals(List.of("train"), TrainingPlan.split(inputs, "", 0, 1, false));
+        assertEquals(List.of("train"), TrainingPlan.split(inputs, "split", 0, 1, false));
+    }
+
+    @Test
     void neverSilentlyDisablesValidationWhenThereIsOnlyOneGroup() {
         var inputs = List.of(
                 new SplitInput("one", null, Path.of("one"), "patient 1"),
@@ -128,20 +136,21 @@ class TrainingPlanTest {
     }
 
     @Test
-    void warnsAboutGapsAndHighOverlapOnlyWhenRelevant() {
-        assertTrue(TrainingPlan.strideHint("CNNModel", 96, 224, 0).contains("gaps between predictions"));
-        assertTrue(TrainingPlan.strideHint("EfficientUNetTissueMaskModel", 96, 224, 0).contains("Training skips"));
-        assertTrue(TrainingPlan.strideHint("CompactUNet", 96, 96, 47).contains("prediction tiles"));
-        assertFalse(TrainingPlan.strideHint("CompactUNet", 96, 96, 0).contains("prediction tiles"));
+    void segmentationTilesOverlapByAnEighthLikeThePythonExport() {
+        // Python: output - max(1, output // 8).
+        assertEquals(224, TrainingPlan.predictionStride(256));
+        assertEquals(448, TrainingPlan.predictionStride(512));
+        assertEquals(84, TrainingPlan.predictionStride(96));
+        assertEquals(1, TrainingPlan.predictionStride(2));
     }
 
     @Test
-    void strideHintMatchesTheExportedStepForEachModel() {
-        assertTrue(TrainingPlan.strideHint("TimmModel", 128, 160, 0).contains("160 px"));
-        assertTrue(TrainingPlan.strideHint("EfficientUNetTissueMaskModel", 128, 160, 0).contains("128 px"));
-        assertTrue(TrainingPlan.strideHint("EfficientUNetTissueMaskModel", 128, 80, 0).contains("80 px"));
-        assertTrue(TrainingPlan.strideHint("CompactUNet", 128, 80, 16).contains("96 px"));
-        assertTrue(TrainingPlan.strideHint("CompactUNet", 128, 80, 64).isEmpty());
+    void predictionHintDescribesTheExportedTilingNotTheTrainingStride() {
+        assertEquals("Predictions use 256 px tiles that overlap by 32 px. Averaging the overlap helps "
+                + "reduce visible seams.", TrainingPlan.predictionHint(true, 256, 0));
+        assertTrue(TrainingPlan.predictionHint(true, 128, 16).startsWith("Predictions use 96 px tiles that overlap by 12 px."));
+        assertTrue(TrainingPlan.predictionHint(false, 224, 0).contains("224 px patches side by side, without overlap"));
+        assertTrue(TrainingPlan.predictionHint(true, 128, 64).isEmpty());
     }
 
     @Test

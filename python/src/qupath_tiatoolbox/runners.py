@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -20,7 +21,22 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
+from .calibration import pixel_size, reader_kwargs, valid_mpp
+from .devices import describe, resolve_device
+
 logger = logging.getLogger(__name__)
+
+
+class _GeometryWarnings(logging.Filter):
+    """Count TIAToolbox's per-polygon repair messages for one engine run."""
+
+    count = 0
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno == logging.WARNING and record.msg == "Invalid geometry found, fix using buffer().":
+            self.count += 1
+            return logging.getLogger().isEnabledFor(logging.DEBUG)
+        return True
 
 
 @dataclass(frozen=True)
@@ -65,19 +81,22 @@ def run_engine(
     model: str = "",
     wsi_path: str,
     save_dir: str,
-    device: str = "cpu",
+    device: str = "auto",
     batch_size: int = 8,
-    num_workers: int = 0,
+    num_workers: int = -1,
     classes: Sequence[str] | None = None,
     artifact_path: str | None = None,
     auto_get_mask: bool = True,
     visible_bounds: Any | None = None,
+    mpp: Any | None = None,
     on_status: Callable[[str], None] = logger.info,
 ) -> dict[str, Any]:
     """Run one tiatoolbox engine on one WSI and return GeoJSON output paths.
 
     Supply a catalog engine and model, or an exported training directory or
     model_config.yaml via ``artifact_path``. The export determines its engine.
+    ``mpp`` is QuPath's pixel size, used only if the file records none.
+    A negative ``num_workers`` chooses loader workers from the image size.
 
     Returns
     -------
@@ -97,6 +116,10 @@ def run_engine(
             out_dir.rmdir()
         except OSError as exc:
             raise ValueError(f"Choose a new or empty output directory: {out_dir}") from exc
+
+    reader_overrides, pixels = _inspect_slide(wsi, mpp, visible_bounds)
+    if num_workers < 0:
+        num_workers = _auto_workers(pixels)
 
     engine_model: Any = model
     ioconfig = None
@@ -122,10 +145,11 @@ def run_engine(
             ioconfig = replace(ioconfig, ignore_index=masked_id)
 
     EngineCls = _load(engine)
+    device = resolve_device(device)
 
     logger.info(
-        "Running %s with model=%s on %s (device=%s, batch_size=%d)",
-        EngineCls.__name__, artifact_path or model, wsi.name, device, batch_size,
+        "Running %s with model=%s on %s (device=%s, batch_size=%d, num_workers=%d)",
+        EngineCls.__name__, artifact_path or model, wsi.name, device, batch_size, num_workers,
     )
 
     eng = EngineCls(
@@ -147,6 +171,10 @@ def run_engine(
 
     if ioconfig is not None:
         run_kwargs["ioconfig"] = ioconfig
+
+    if reader_overrides is not None:
+        logger.info("Using QuPath's pixel size %s µm for %s", reader_overrides["mpp"], wsi.name)
+        run_kwargs["wsireader_kwargs"] = reader_overrides
 
     if engine == "semantic_segmentor":
         eng.on_status = on_status
@@ -173,7 +201,10 @@ def run_engine(
         auto_get_mask=auto_get_mask,
     )
 
-    on_status(f"Running inference on {wsi.name}…")
+    on_status(f"Running inference on {wsi.name} using {describe(device)}…")
+    # TIAToolbox 2.2.1 reports attempted repairs through the root logger.
+    repairs = _GeometryWarnings()
+    logging.getLogger().addFilter(repairs)
     try:
         result = eng.run(**run_kwargs)
     except ValueError as exc:
@@ -183,6 +214,10 @@ def run_engine(
                 "Try again with automatic tissue masking turned off."
             ) from exc
         raise
+    finally:
+        logging.getLogger().removeFilter(repairs)
+        if repairs.count:
+            logger.warning("TIAToolbox attempted to repair %d invalid geometries in %s.", repairs.count, wsi.name)
 
     geojsons = _collect_geojson_paths(result, out_dir)
     logger.info("Engine produced %d GeoJSON file(s): %s", len(geojsons), geojsons)
@@ -235,6 +270,44 @@ def _load_training_export(path: Path) -> tuple[str, Any, Any]:
         "Expected a trained patch classifier or semantic segmentor with an "
         f"inference IO configuration in {path}, got {type(ioconfig).__name__}."
     )
+
+
+def _inspect_slide(
+    wsi: Path, mpp: Any | None, visible_bounds: Any | None
+) -> tuple[dict[str, Any] | None, int]:
+    """Return reader arguments with QuPath's pixel size, only for files that record
+    none (such as PNG or JPEG tiles), and the number of baseline pixels to process.
+    """
+    from tiatoolbox.wsicore.wsireader import WSIReader
+
+    try:
+        with WSIReader.open(wsi) as reader:
+            own_mpp = valid_mpp(reader.info.mpp)
+            width, height = (int(size) for size in reader.info.slide_dimensions)
+    except Exception:  # noqa: BLE001 - the engine reports the real error when it opens the file
+        logger.debug("Could not inspect %s before inference", wsi, exc_info=True)
+        return None, 0
+    bounds = _parse_visible_bounds(visible_bounds)
+    if bounds is not None:
+        width, height = min(width, int(bounds[2])), min(height, int(bounds[3]))
+    pair = pixel_size(mpp)
+    overrides = reader_kwargs(pair) if pair is not None and not own_mpp else None
+    return overrides, width * height
+
+
+def _auto_workers(pixels: int) -> int:
+    """Loader workers for an image with this many baseline pixels.
+
+    A spawned worker (Windows, macOS) imports PyTorch afresh, which added about
+    15 s per image on Windows: workers paid off only for whole slides. Forked
+    workers (Linux) start almost at once.
+    """
+    import multiprocessing
+
+    threshold = 100_000_000 if multiprocessing.get_start_method() == "fork" else 1_000_000_000
+    if pixels < threshold:
+        return 0
+    return max(0, min(4, (os.cpu_count() or 1) // 2))
 
 
 def _exclude_masked_pixels(image: Any, *, postproc: Any, masked_id: int) -> Any:

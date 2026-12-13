@@ -104,8 +104,11 @@ public class TIAController {
                 updateModelDescription());
         modelChoice.getSelectionModel().selectFirst();
 
-        deviceChoice.setItems(FXCollections.observableArrayList("cpu", "cuda", "mps"));
-        deviceChoice.getSelectionModel().select(TIAPrefs.device.get());
+        // Offer only devices this platform can have: CUDA is never available on a Mac, MPS only there.
+        boolean mac = System.getProperty("os.name", "").startsWith("Mac");
+        deviceChoice.setItems(FXCollections.observableArrayList("auto", "cpu", mac ? "mps" : "cuda"));
+        var savedDevice = TIAPrefs.device.get();
+        deviceChoice.getSelectionModel().select(deviceChoice.getItems().contains(savedDevice) ? savedDevice : "auto");
         TIAPrefs.device.bind(deviceChoice.getSelectionModel().selectedItemProperty());
 
         batchSpinner.setValueFactory(
@@ -210,9 +213,7 @@ public class TIAController {
                 if (tokens.length == 0 || (tokens.length == 1 && tokens[0].isEmpty())) {
                     return true;
                 }
-                String haystack = (nullToEmpty(m.name()) + " "
-                                 + nullToEmpty(m.description()) + " "
-                                 + nullToEmpty(m.task())).toLowerCase();
+                String haystack = m.searchText();
                 for (String tok : tokens) {
                     if (!tok.isEmpty() && !haystack.contains(tok)) {
                         return false;
@@ -233,10 +234,6 @@ public class TIAController {
                 });
             }
         });
-    }
-
-    private static String nullToEmpty(String s) {
-        return s == null ? "" : s;
     }
 
     /**

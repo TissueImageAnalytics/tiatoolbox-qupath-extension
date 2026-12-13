@@ -106,24 +106,24 @@ final class TrainingPlan {
         return inputs.stream().map(input -> assignments.get(sourceGroups.get(input.source()))).toList();
     }
 
-    /** Both setup and review must describe the stride saved in the model's IO configuration. */
-    static String strideHint(String modelType, int size, int stride, int margin) {
-        int predictionStride = switch (modelType) {
-            case "CompactUNet" -> size - 2 * margin;
-            case "EfficientUNetTissueMaskModel" -> Math.min(size, stride);
-            default -> stride;
-        };
-        if (predictionStride <= 0) return "";
-        double cost = Math.pow((double) size / predictionStride, 2);
-        String hint = MessageFormat.format(RES.getString("training.stride-hint"), predictionStride);
-        if (stride > size) {
-            String key = predictionStride > size ? "training.stride-gaps" : "training.stride-sparse";
-            hint += " " + RES.getString(key);
-        }
-        if (cost >= 2) {
-            hint += " " + MessageFormat.format(RES.getString("training.stride-cost"), cost);
-        }
-        return hint;
+    /**
+     * Step between segmentation prediction tiles, overlapping by about an eighth.
+     * Must match {@code qupath_tiatoolbox.training.prediction_stride}.
+     */
+    static int predictionStride(int outputSize) {
+        return outputSize - Math.max(1, outputSize / 8);
+    }
+
+    /**
+     * Describe the tiling saved in the model's IO configuration. The training
+     * stride only spaces the training patches, so it plays no part here.
+     */
+    static String predictionHint(boolean segmentation, int size, int margin) {
+        if (!segmentation) return MessageFormat.format(RES.getString("training.prediction-patches"), size);
+        int output = size - 2 * margin;
+        if (output <= 0) return "";
+        return MessageFormat.format(RES.getString("training.prediction-tiles"),
+                output, output - predictionStride(output));
     }
 
     static void validateEfficientPatch(int patchSize) {

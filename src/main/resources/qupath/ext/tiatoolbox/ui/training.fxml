@@ -37,15 +37,14 @@
             </GridPane>
             <Label fx:id="taskHint" wrapText="true"/>
             <VBox fx:id="segmentationOptions" spacing="5">
-                <CheckBox fx:id="ignoreUnlabelledCheck" text="%training.ignore-unlabelled" wrapText="true"/>
-                <Label text="%training.ignore-hint" wrapText="true"/>
+                <CheckBox fx:id="backgroundCheck" text="%training.background" wrapText="true"/>
+                <Label fx:id="backgroundHint" wrapText="true"/>
             </VBox>
 
             <Label text="%training.classes" style="-fx-font-weight: bold;"/>
             <Label text="%training.saved-hint" wrapText="true"/>
             <CheckBox fx:id="includePredictionsCheck" wrapText="true"/>
             <FlowPane fx:id="classBox" hgap="16" vgap="6"/>
-            <Label fx:id="classOrderLabel" wrapText="true"/>
             <Label fx:id="classHint" wrapText="true" style="-fx-font-weight: bold;"/>
 
             <GridPane hgap="10" vgap="7">
@@ -62,20 +61,13 @@
                 <Label text="%training.epochs" GridPane.columnIndex="2"/>
                 <Spinner fx:id="epochsSpinner" editable="true" prefWidth="115" maxWidth="Infinity" GridPane.columnIndex="3"/>
 
-                <Label text="%training.learning-rate" GridPane.rowIndex="1"/>
-                <TextField fx:id="learningRateField" prefWidth="115" GridPane.columnIndex="1" GridPane.rowIndex="1"/>
+                <Label text="%training.patch-size" GridPane.rowIndex="1"/>
+                <Spinner fx:id="patchSizeSpinner" editable="true" prefWidth="115" maxWidth="Infinity" GridPane.columnIndex="1" GridPane.rowIndex="1"/>
                 <Label text="%ui.batch-size" GridPane.columnIndex="2" GridPane.rowIndex="1"/>
                 <Spinner fx:id="batchSpinner" editable="true" prefWidth="115" maxWidth="Infinity" GridPane.columnIndex="3" GridPane.rowIndex="1"/>
 
-                <Label text="%training.patch-size" GridPane.rowIndex="2"/>
-                <Spinner fx:id="patchSizeSpinner" editable="true" prefWidth="115" maxWidth="Infinity" GridPane.columnIndex="1" GridPane.rowIndex="2"/>
-                <Label text="%training.stride" GridPane.columnIndex="2" GridPane.rowIndex="2"/>
-                <Spinner fx:id="strideSpinner" editable="true" prefWidth="115" maxWidth="Infinity" GridPane.columnIndex="3" GridPane.rowIndex="2"/>
-
-                <Label text="%training.mpp" GridPane.rowIndex="3"/>
-                <Spinner fx:id="mppSpinner" editable="true" prefWidth="115" maxWidth="Infinity" GridPane.columnIndex="1" GridPane.rowIndex="3"/>
-                <Label text="%training.seed" GridPane.columnIndex="2" GridPane.rowIndex="3"/>
-                <Spinner fx:id="seedSpinner" editable="true" prefWidth="115" maxWidth="Infinity" GridPane.columnIndex="3" GridPane.rowIndex="3"/>
+                <Label text="%training.mpp" GridPane.rowIndex="2"/>
+                <Spinner fx:id="mppSpinner" editable="true" prefWidth="115" maxWidth="Infinity" GridPane.columnIndex="1" GridPane.rowIndex="2"/>
             </GridPane>
 
             <HBox fx:id="compactOptions" spacing="10" alignment="CENTER_LEFT">
@@ -83,7 +75,7 @@
                 <Spinner fx:id="marginSpinner" editable="true" prefWidth="115"/>
                 <Label fx:id="marginHint" wrapText="true" HBox.hgrow="ALWAYS"/>
             </HBox>
-            <Label fx:id="strideHint" wrapText="true"/>
+            <Label fx:id="predictionHint" wrapText="true"/>
 
             <TitledPane text="%training.split" expanded="true" animated="false">
                 <VBox spacing="7">
@@ -105,19 +97,13 @@
                         <Spinner fx:id="maxPatchesSpinner" editable="true" prefWidth="115" maxWidth="Infinity" GridPane.columnIndex="3" GridPane.rowIndex="3"/>
                         <Label text="%training.sampling" GridPane.rowIndex="4"/>
                         <ChoiceBox fx:id="samplingChoice" maxWidth="Infinity" GridPane.columnIndex="1" GridPane.rowIndex="4" GridPane.columnSpan="3"/>
-                    </GridPane>
-                    <GridPane fx:id="balancedOptions" hgap="10" vgap="7">
-                        <columnConstraints>
-                            <ColumnConstraints minWidth="145"/>
-                            <ColumnConstraints hgrow="ALWAYS"/>
-                            <ColumnConstraints minWidth="145"/>
-                            <ColumnConstraints hgrow="ALWAYS"/>
-                        </columnConstraints>
-                        <Label text="%training.min-fraction"/>
-                        <Spinner fx:id="minFractionSpinner" editable="true" prefWidth="115" maxWidth="Infinity" GridPane.columnIndex="1"/>
-                        <Label text="%training.samples" GridPane.columnIndex="2"/>
-                        <Spinner fx:id="samplesSpinner" editable="true" prefWidth="115" maxWidth="Infinity" GridPane.columnIndex="3"/>
-                        <Label text="%training.balanced-hint" wrapText="true" GridPane.columnSpan="4" GridPane.rowIndex="1"/>
+                        <Label fx:id="minFractionLabel" text="%training.min-fraction" GridPane.rowIndex="5"/>
+                        <Spinner fx:id="minFractionSpinner" editable="true" prefWidth="115" maxWidth="Infinity" GridPane.columnIndex="1" GridPane.rowIndex="5">
+                            <tooltip><Tooltip text="%training.min-fraction-tip" wrapText="true" maxWidth="420"/></tooltip>
+                        </Spinner>
+                        <Label fx:id="samplesLabel" text="%training.samples" GridPane.columnIndex="2" GridPane.rowIndex="5"/>
+                        <Spinner fx:id="samplesSpinner" editable="true" prefWidth="115" maxWidth="Infinity" GridPane.columnIndex="3" GridPane.rowIndex="5"/>
+                        <Label fx:id="balancedHint" text="%training.balanced-hint" wrapText="true" GridPane.columnSpan="4" GridPane.rowIndex="6"/>
                     </GridPane>
                 </VBox>
             </TitledPane>
@@ -130,21 +116,33 @@
                         <ColumnConstraints minWidth="145"/>
                         <ColumnConstraints hgrow="ALWAYS"/>
                     </columnConstraints>
-                    <Label text="%training.augmentation"/>
-                    <ChoiceBox fx:id="augmentationChoice" maxWidth="Infinity" GridPane.columnIndex="1"/>
-                    <Label text="%training.jitter" GridPane.columnIndex="2"/>
-                    <Spinner fx:id="jitterSpinner" editable="true" prefWidth="115" maxWidth="Infinity" GridPane.columnIndex="3"/>
+                    <Label text="%training.learning-rate"/>
+                    <TextField fx:id="learningRateField" prefWidth="115" GridPane.columnIndex="1"/>
+                    <Label text="%training.weight-decay" GridPane.columnIndex="2"/>
+                    <TextField fx:id="weightDecayField" prefWidth="115" text="0" GridPane.columnIndex="3"/>
                     <Label text="%training.optimizer" GridPane.rowIndex="1"/>
                     <ChoiceBox fx:id="optimizerChoice" maxWidth="Infinity" GridPane.columnIndex="1" GridPane.rowIndex="1"/>
-                    <Label text="%training.weight-decay" GridPane.columnIndex="2" GridPane.rowIndex="1"/>
-                    <TextField fx:id="weightDecayField" prefWidth="115" text="0" GridPane.columnIndex="3" GridPane.rowIndex="1"/>
-                    <Label text="%training.scheduler" GridPane.rowIndex="2"/>
-                    <ChoiceBox fx:id="schedulerChoice" maxWidth="Infinity" GridPane.columnIndex="1" GridPane.rowIndex="2"/>
-                    <Label text="%training.workers" GridPane.columnIndex="2" GridPane.rowIndex="2"/>
-                    <Spinner fx:id="workersSpinner" editable="true" prefWidth="115" maxWidth="Infinity" GridPane.columnIndex="3" GridPane.rowIndex="2"/>
-                    <Label text="%training.monitor" GridPane.rowIndex="3"/>
-                    <ChoiceBox fx:id="monitorChoice" maxWidth="Infinity" GridPane.columnIndex="1" GridPane.rowIndex="3" GridPane.columnSpan="3"/>
-                    <Label text="%training.workers-hint" wrapText="true" GridPane.rowIndex="4" GridPane.columnSpan="4"/>
+                    <Label text="%training.scheduler" GridPane.columnIndex="2" GridPane.rowIndex="1"/>
+                    <ChoiceBox fx:id="schedulerChoice" maxWidth="Infinity" GridPane.columnIndex="3" GridPane.rowIndex="1"/>
+                    <Label text="%training.augmentation" GridPane.rowIndex="2"/>
+                    <ChoiceBox fx:id="augmentationChoice" maxWidth="Infinity" GridPane.columnIndex="1" GridPane.rowIndex="2"/>
+                    <Label text="%training.jitter" GridPane.columnIndex="2" GridPane.rowIndex="2"/>
+                    <Spinner fx:id="jitterSpinner" editable="true" prefWidth="115" maxWidth="Infinity" GridPane.columnIndex="3" GridPane.rowIndex="2"/>
+                    <Label text="%training.stride" GridPane.rowIndex="3"/>
+                    <Spinner fx:id="strideSpinner" editable="true" prefWidth="115" maxWidth="Infinity" GridPane.columnIndex="1" GridPane.rowIndex="3">
+                        <tooltip><Tooltip text="%training.stride-tip" wrapText="true" maxWidth="420"/></tooltip>
+                    </Spinner>
+                    <Label text="%training.seed" GridPane.columnIndex="2" GridPane.rowIndex="3"/>
+                    <Spinner fx:id="seedSpinner" editable="true" prefWidth="115" maxWidth="Infinity" GridPane.columnIndex="3" GridPane.rowIndex="3"/>
+                    <Label text="%training.monitor" GridPane.rowIndex="4"/>
+                    <ChoiceBox fx:id="monitorChoice" maxWidth="Infinity" GridPane.columnIndex="1" GridPane.rowIndex="4" GridPane.columnSpan="3"/>
+                    <Label text="%training.workers" GridPane.rowIndex="5"/>
+                    <Spinner fx:id="workersSpinner" editable="true" prefWidth="115" maxWidth="Infinity" GridPane.columnIndex="1" GridPane.rowIndex="5"/>
+                    <Label text="%training.workers-hint" wrapText="true" GridPane.rowIndex="6" GridPane.columnSpan="4"/>
+                    <CheckBox fx:id="pretrainedCheck" selected="true" text="%training.pretrained"
+                              wrapText="true" GridPane.rowIndex="7" GridPane.columnSpan="4">
+                        <tooltip><Tooltip text="%training.pretrained-tip" wrapText="true" maxWidth="420"/></tooltip>
+                    </CheckBox>
                 </GridPane>
             </TitledPane>
         </VBox>
